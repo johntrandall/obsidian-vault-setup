@@ -1,0 +1,529 @@
+"""The `setup` verb end to end against a fake Obsidian (obsidian-vault-lifecycle D2 sections 2 and 8, layer one;
+build cycle remake-1, gates G2, G4, G5): the last-written rule (written, kept, adopted, adopt-defaults, lost record,
+cut off between intent and write), idempotence (a second run plans no change), a run cut off after each stage, two
+writers on one record, the stops, the record, and no watchbill. Run: python3 -m pytest tests/ (no Obsidian).
+"""
+import json
+import multiprocessing
+import os
+import re
+import shutil
+import subprocess
+
+import pytest
+import yaml
+
+from setup_harness import MANIFEST, FakeObsidian, args, git, load_tool, read_json, write_json, write_record
+
+
+@pytest.fixture
+def tool():
+    return load_tool()
+
+
+@pytest.fixture
+def env(tool, tmp_path, monkeypatch):
+    """A temporary records folder, lock folder and defaults file; no commit; no global git config."""
+    records = tmp_path / "records"
+    records.mkdir()
+    manifest = tmp_path / "defaults.yaml"
+    manifest.write_text(yaml.safe_dump(MANIFEST, allow_unicode=True))
+    monkeypatch.setattr(tool, "MANIFEST", str(manifest))
+    monkeypatch.setenv("OBSIDIAN_VAULT_SETUP_RECORDS", str(records))
+    monkeypatch.setenv("VAULT_LIFECYCLE_LOCK_DIR", str(tmp_path / "locks"))
+    monkeypatch.setenv("VAULT_LIFECYCLE_NO_COMMIT", "1")
+    monkeypatch.setenv("VAULT_LIFECYCLE_NOW", "2026-12-10T15:00:00-05:00")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    return {"records": str(records), "tmp": tmp_path}
+
+
+@pytest.fixture
+def app(tool, monkeypatch):
+    return FakeObsidian(tool, monkeypatch)
+
+
+def vault(env, name="v"):
+    path = env["tmp"] / name
+    (path / "notes").mkdir(parents=True, exist_ok=True)
+    (path / "notes" / "a.md").write_text("# a\n")
+    return os.path.realpath(path)
+
+
+def record_of(tool, env, home):
+    path = os.path.join(env["records"], tool.record_slug(home) + ".md")
+    fm, body = tool.parse_record(open(path).read())
+    return fm, tool.read_setup_block(body), body
+
+
+def run(tool, path, capsys, **over):
+    code = tool.run_setup(path, args(path, **over))
+    return code, capsys.readouterr().out
+
+
+def data_json(path, pid):
+    return read_json(os.path.join(path, ".obsidian", "plugins", pid, "data.json"), {})
+
+
+# ---- idempotence on the three fixture vaults (G2)
+
+def test_empty_folder_is_registered_set_up_and_a_second_run_plans_no_change(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    assert ("register", path) in app.calls
+    assert data_json(path, "window-title")["template"] == "{{vault}} · {{note}}"
+    assert "window-title" in app.enabled_plugins("v")
+    app.calls.clear()
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    assert app.writes() == [], app.writes()
+    assert "no change: the vault is set up as the defaults say" in out
+
+
+def test_half_set_up_vault_is_finished_and_a_second_run_plans_no_change(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    app.add_vault(path)
+    app.install("v", "window-title", data={"template": "{{vault}} · {{note}}"})   # one plugin there, nothing else
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    assert ("install", "track-changes") in app.calls
+    assert ("register", path) not in app.calls
+    assert not any(c[0] == "plugin-settings" and c[1] == "window-title" for c in app.calls)  # already the default
+    app.calls.clear()
+    code, out = run(tool, path, capsys)
+    assert app.writes() == [] and "no change" in out
+
+
+def test_proper_vault_changes_nothing_and_says_so(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    run(tool, path, capsys)
+    record_before = open(os.path.join(env["records"], tool.record_slug(path) + ".md")).read()
+    app.calls.clear()
+    code, out = run(tool, path, capsys)
+    assert code == 0 and app.writes() == [] and "no change" in out
+    assert open(os.path.join(env["records"], tool.record_slug(path) + ".md")).read() == record_before
+
+
+# ---- the last-written rule
+
+def test_written_an_absent_setting_is_written_recorded_and_read_back(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    run(tool, path, capsys)
+    _fm, block, _ = record_of(tool, env, path)
+    assert block["last_written"]["plugin:track-changes:localAuthorName"] == "John Randall"
+    assert block["last_written"]["plugin:track-changes:panel.width"] == 320
+    assert block["last_written"]["core:switcher:showAllFileTypes"] is True
+    assert block["pending"] == {}
+
+
+def test_kept_a_value_set_by_hand_is_kept_and_reported_once(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    run(tool, path, capsys)
+    tc = data_json(path, "track-changes")
+    tc["localAuthorName"] = "Somebody Else"   # a person changes it in Obsidian
+    write_json(os.path.join(path, ".obsidian/plugins/track-changes/data.json"), tc)
+    app.calls.clear()
+    code, out = run(tool, path, capsys)
+    assert "kept: set by hand: plugin:track-changes:localAuthorName" in out
+    assert data_json(path, "track-changes")["localAuthorName"] == "Somebody Else"
+    assert not any(c[0] == "plugin-settings" for c in app.calls)
+    _fm, block, body = record_of(tool, env, path)
+    assert block["kept_by_hand"]["plugin:track-changes:localAuthorName"] == "Somebody Else"
+    assert body.count("kept: set by hand: plugin:track-changes:localAuthorName") == 1
+    code, out = run(tool, path, capsys)   # the third run reports nothing new
+    _fm, _block, body = record_of(tool, env, path)
+    assert body.count("kept: set by hand: plugin:track-changes:localAuthorName") == 1
+    assert "kept: set by hand" not in out
+
+
+def test_adopted_a_value_already_equal_to_the_default_is_recorded_not_written(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    app.add_vault(path)
+    app.install("v", "track-changes", data={"localAuthorName": "John Randall", "panel": {"width": 320}})
+    code, out = run(tool, path, capsys)
+    assert "adopted: plugin:track-changes:localAuthorName already holds the default" in out
+    assert not any(c[0] == "plugin-settings" and c[1] == "track-changes" for c in app.calls)
+    _fm, block, _ = record_of(tool, env, path)
+    assert block["last_written"]["plugin:track-changes:localAuthorName"] == "John Randall"
+
+
+def test_first_run_on_an_old_vault_keeps_every_existing_value(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    app.add_vault(path)
+    app.install("v", "track-changes", data={"localAuthorName": "Old Name"})
+    code, out = run(tool, path, capsys)
+    assert data_json(path, "track-changes")["localAuthorName"] == "Old Name"
+    assert data_json(path, "track-changes")["panel"] == {"width": 320}      # the absent one is written
+
+
+def test_adopt_defaults_writes_over_values_set_by_hand(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    app.add_vault(path)
+    app.install("v", "track-changes", data={"localAuthorName": "Old Name"})
+    code, out = run(tool, path, capsys, adopt_defaults=True)
+    assert data_json(path, "track-changes")["localAuthorName"] == "John Randall"
+    assert "written (--adopt-defaults): plugin:track-changes:localAuthorName" in out
+
+
+def test_the_default_changed_a_value_the_tool_wrote_is_written_again(tool, env, app, capsys, monkeypatch):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    run(tool, path, capsys)
+    MANIFEST_2 = json.loads(json.dumps(MANIFEST))
+    MANIFEST_2["plugins"]["track-changes"]["settings"]["localAuthorName"] = "J. Randall"
+    with open(tool.MANIFEST, "w") as f:
+        yaml.safe_dump(MANIFEST_2, f, allow_unicode=True)
+    code, out = run(tool, path, capsys)
+    assert data_json(path, "track-changes")["localAuthorName"] == "J. Randall"
+    assert "written (the default changed)" in out
+
+
+def test_lost_record_every_present_value_counts_as_set_by_hand(tool, env, app, capsys):
+    path = vault(env)
+    rec = write_record(env["records"], tool, path)
+    run(tool, path, capsys)
+    tc = data_json(path, "track-changes")
+    tc["localAuthorName"] = "Somebody Else"
+    write_json(os.path.join(path, ".obsidian/plugins/track-changes/data.json"), tc)
+    write_record(env["records"], tool, path)     # the record is rewritten without its Setup state: lost
+    app.calls.clear()
+    code, out = run(tool, path, capsys)
+    assert data_json(path, "track-changes")["localAuthorName"] == "Somebody Else"
+    assert not any(c[0] == "plugin-settings" for c in app.calls)
+    assert "kept: set by hand: plugin:track-changes:localAuthorName" in out
+    assert rec
+
+
+def test_cut_off_between_intent_and_write_the_next_run_writes(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    app.add_vault(path)
+    app.install("v", "track-changes")
+    app.fail["apply_settings"] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        tool.run_setup(path, args(path))
+    _fm, block, _ = record_of(tool, env, path)
+    assert block["pending"] == {"plugin:window-title:template": "{{vault}} · {{note}}"}, "the intent is on the record before the write"
+    assert "template" not in data_json(path, "window-title")   # cut off before the write
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    _fm, block, _ = record_of(tool, env, path)
+    assert block["pending"] == {}
+    assert data_json(path, "track-changes")["localAuthorName"] == "John Randall"
+    assert block["last_written"]["plugin:track-changes:localAuthorName"] == "John Randall"
+
+
+def test_cut_off_after_the_write_before_the_read_back_the_next_run_finishes_it(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    app.add_vault(path)
+    app.install("v", "track-changes")
+    app.fail["after_apply_settings"] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        tool.run_setup(path, args(path))
+    app.calls.clear()
+    code, out = run(tool, path, capsys)
+    _fm, block, _ = record_of(tool, env, path)
+    assert block["pending"] == {}
+    assert block["last_written"]["plugin:window-title:template"] == "{{vault}} · {{note}}"
+    assert "kept: set by hand" not in out   # the tool's own write is not mistaken for a person's
+
+
+# ---- a run cut off after each stage, then run again
+
+@pytest.mark.parametrize("where", ["register_vault", "apply_settings", "livesync_write"])
+def test_a_run_cut_off_at_each_stage_finishes_on_the_next_run(tool, env, app, capsys, where):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    if where != "register_vault":
+        app.add_vault(path)
+    if where == "livesync_write":
+        app.install("v", "obsidian-livesync", version="1.0.50", data={"syncIgnoreRegEx": ""})
+        app._set_enabled("v", "obsidian-livesync", True)
+    app.fail[where] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        tool.run_setup(path, args(path))
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    app.calls.clear()
+    code, out = run(tool, path, capsys)
+    assert app.writes() == [] and "no change" in out
+
+
+# ---- stage 3 through LiveSync's own settings call
+
+def livesync_vault(tool, env, app, version="1.0.50", current="", enabled=True):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    app.add_vault(path)
+    app.install("v", "obsidian-livesync", version=version,
+                data={"syncIgnoreRegEx": current, "syncInternalFilesIgnorePatterns": "\\/node_modules\\/, \\/\\.git\\/, \\/obsidian-livesync\\/"})
+    if enabled:
+        app._set_enabled("v", "obsidian-livesync", True)
+    os.makedirs(os.path.join(path, "src"), exist_ok=True)
+    open(os.path.join(path, "src", "x.py"), "w").write("")
+    return path
+
+
+def test_left_out_list_is_written_through_livesync_and_read_back(tool, env, app, capsys):
+    retired = MANIFEST["sync_filter"]["retired"][0]
+    path = livesync_vault(tool, env, app, current=f"^planner/|[]|{retired}")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    written = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"].split("|[]|")
+    assert "^planner/" in written and retired not in written
+    assert any(re.search(e, "src/x.py") for e in written)
+    fm, block, body = record_of(tool, env, path)
+    assert fm["filter_kept"] == ["^planner/"]
+    assert fm["filter_dropped"] == [retired]
+    assert block["filter_written"] == written
+    assert "  kept (" in out and "  added (" in out and "  dropped (1):" in out
+    assert "dropped from the left-out list" in body
+    app.calls.clear()
+    code, out = run(tool, path, capsys)
+    assert app.writes() == [] and "no change" in out
+
+
+def test_an_unknown_livesync_version_stops_before_anything_is_written(tool, env, app, capsys):
+    path = livesync_vault(tool, env, app, version="1.0.39")
+    code, out = run(tool, path, capsys)
+    assert code == 2 and "LiveSync 1.0.39 is a version setup has not driven" in out
+    assert not any(c[0] == "livesync" for c in app.calls)
+    fm, _block, _ = record_of(tool, env, path)
+    assert fm["setup_state"].startswith("stopped at 3-left-out")
+
+
+def test_livesync_switched_off_is_never_switched_on(tool, env, app, capsys):
+    path = livesync_vault(tool, env, app, enabled=False)
+    code, out = run(tool, path, capsys)
+    assert code == 2 and "never switches it on" in out
+    assert ("plugin:enable", "obsidian-livesync") not in app.calls
+
+
+def test_without_livesync_the_lists_are_recorded_for_the_join(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    code, out = run(tool, path, capsys)
+    assert code == 0
+    _fm, block, _ = record_of(tool, env, path)
+    assert block["filter_pending"]["left_out"]
+    assert "the join writes them (stage 4)" in out
+
+
+def test_undecided_paths_are_listed_on_the_record_with_size_and_rule(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    with open(os.path.join(path, "notes", "poster.png"), "wb") as f:
+        f.truncate(6 * 1024 * 1024)
+    run(tool, path, capsys)
+    fm, _block, _ = record_of(tool, env, path)
+    assert fm["filter_undecided"] == ["notes/poster.png | 6.0 MB | G: an image over 5 MB"]
+
+
+# ---- the vault's own file through the verb
+
+def test_filter_extra_moves_into_the_vault_file_once_uncommitted(tool, env, app, capsys):
+    path = vault(env)
+    git(path, "init", "-q")
+    write_record(env["records"], tool, path, extra='["^backups/"]')
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    data = yaml.safe_load(open(os.path.join(path, ".vault-sync.yaml")))
+    assert data == {"version": 1, "extra": ["^backups/"]}
+    assert "?? .vault-sync.yaml" in git(path, "status", "--porcelain")   # left for the vault's own project
+    fm, block, _ = record_of(tool, env, path)
+    assert fm["filter_extra"] == [] and block["filter_extra_folded"]
+    assert block["vault_file"]["content"].endswith("- ^backups/\n")
+    code, out = run(tool, path, capsys)
+    assert "moved the record's filter_extra" not in out
+
+
+def test_a_malformed_vault_file_stops_the_vault_with_the_reason_on_the_record(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    open(os.path.join(path, ".vault-sync.yaml"), "w").write("version: 1\nextra: [\n")
+    code, out = run(tool, path, capsys)
+    assert code == 2 and "does not parse" in out
+    assert app.writes() == []
+    fm, _block, _ = record_of(tool, env, path)
+    assert "does not parse" in fm["setup_state"]
+
+
+def test_a_deleted_vault_file_is_noticed_and_kept_on_the_record(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    open(os.path.join(path, ".vault-sync.yaml"), "w").write("version: 1\nleave_out: [notes/a.md]\n")
+    run(tool, path, capsys)
+    os.unlink(os.path.join(path, ".vault-sync.yaml"))
+    code, out = run(tool, path, capsys)
+    assert ".vault-sync.yaml is missing; the record keeps its last-seen copy" in out
+    _fm, block, _ = record_of(tool, env, path)
+    assert "notes/a.md" in block["vault_file"]["content"]
+
+
+# ---- stops
+
+@pytest.mark.parametrize("policy", ["hold", "never", "obsidian-sync"])
+def test_a_vault_whose_policy_says_no_is_not_touched(tool, env, app, capsys, policy):
+    path = vault(env)
+    write_record(env["records"], tool, path, policy=policy)
+    code, out = run(tool, path, capsys)
+    assert code == 2 and f"policy is {policy}" in out
+    assert app.calls == []
+
+
+def test_another_sync_engine_stops_the_run(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    app.add_vault(path)
+    app._set_enabled("v", "remotely-save", True)
+    app.calls.clear()
+    code, out = run(tool, path, capsys)
+    assert code == 2 and "another sync engine" in out and app.writes() == []
+
+
+def test_a_closed_window_is_left_as_found_without_open(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    app.add_vault(path)
+    app.open.discard(path)
+    code, out = run(tool, path, capsys)
+    assert code == 2 and "leaves windows as it finds them" in out
+
+
+# ---- G4: no push in this version
+
+def test_without_no_sync_it_stops_after_stage_3_saying_the_push_is_not_built(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    code, out = run(tool, path, capsys, no_sync=False)
+    assert code == 2 and "the push to LiveSync is not built in this version" in out
+    fm, block, _ = record_of(tool, env, path)
+    assert block["stages"]["3-left-out"] == "done"
+    assert block["stages"]["4-sync"].startswith("stopped")
+
+
+def test_the_setup_code_holds_no_secret_read_and_no_livesync_push(tool):
+    source = open(tool.__file__).read()
+    start = source.index("# ------------------------------------------------------------------------------ setup (loop 1)")
+    section = source[start:source.index("\ndef git_root(folder):")]
+    code_lines = "\n".join(l for l in section.splitlines() if not l.lstrip().startswith("#"))
+    for forbidden in ('"op"', "'op'", "op read", "op item", "security find", "find-generic-password", "Keychain(",
+                      "replicate(", "rebuild(", "rebuildAll", "fetchAll", "configureHiddenFileSync", "openReplication",
+                      "'FETCH'", '"FETCH"', "markRemoteResolved", "tryResetRemoteDatabase"):
+        assert forbidden not in code_lines, forbidden
+
+
+# ---- G5: standalone
+
+def test_runs_to_the_end_with_no_watchbill_and_no_records_folder(tool, env, app, capsys, monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("OBSIDIAN_VAULT_SETUP_RECORDS", "none")
+    assert shutil.which("watchbill") is None
+    path = vault(env)
+    code, out = tool.run_setup(path, args(path, profile=None)), capsys.readouterr().out
+    assert code == 0, out
+    assert "no record for this vault and no records folder" in out
+    code, out = tool.run_setup(path, args(path, profile=None)), capsys.readouterr().out
+    assert code == 0 and "no change" in out
+
+
+# ---- one writer per vault
+
+def _hold(lock_dir, home, ready, release):
+    os.environ["VAULT_LIFECYCLE_LOCK_DIR"] = lock_dir
+    tool = load_tool()
+    with tool.VaultLock(home, "a test writer"):
+        ready.set()
+        release.wait(10)
+
+
+def test_a_second_writer_on_the_vault_stops_with_who_holds_it(tool, env, app, capsys, monkeypatch):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    monkeypatch.setenv("VAULT_LIFECYCLE_LOCK_WAIT", "0.3")
+    ctx = multiprocessing.get_context("fork")
+    ready, release = ctx.Event(), ctx.Event()
+    p = ctx.Process(target=_hold, args=(os.environ["VAULT_LIFECYCLE_LOCK_DIR"], path, ready, release))
+    p.start()
+    try:
+        assert ready.wait(10)
+        with pytest.raises(tool.Stop) as caught:
+            tool.run_setup(path, args(path))
+        assert "a test writer" in str(caught.value)
+    finally:
+        release.set()
+        p.join(10)
+
+
+def test_the_lock_file_is_the_one_obsidian_vault_lifecycle_uses(tool, env):
+    lock = tool.VaultLock("~/dev/docket", "x")
+    assert lock.path == os.path.join(os.environ["VAULT_LIFECYCLE_LOCK_DIR"], "dev-docket.lock")
+    assert tool.record_slug("~/AppData/ObsidianVaults/callimachus") == "appdata-obsidianvaults-callimachus"
+
+
+def test_two_writers_on_one_record_keep_both_writes(tool, env, app, capsys):
+    """Another writer (a verb, John's tick) changes the record while setup runs: setup carries over only its own
+    fields, its block and its Log lines."""
+    path = vault(env)
+    rec = write_record(env["records"], tool, path)
+    real = app.apply_settings
+
+    def meanwhile(*a, **k):
+        text = open(rec).read().replace('want_mel_present: "on"', 'want_mel_present: "off"')
+        text = text.replace("- 2026-11-15 12:24 EST, a test: made", "- 2026-11-15 12:24 EST, a test: made\n- another writer's line")
+        open(rec, "w").write(text)
+        app.apply_settings = real
+        return real(*a, **k)
+
+    app.apply_settings = meanwhile
+    tool.apply_settings = meanwhile
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    fm, block, body = record_of(tool, env, path)
+    assert fm["want_mel_present"] == "off"
+    assert "- another writer's line" in body
+    assert block["last_written"]
+
+
+def test_record_commit_with_plain_git_when_the_records_folder_is_a_repository(tool, env, app, capsys, monkeypatch):
+    monkeypatch.delenv("VAULT_LIFECYCLE_NO_COMMIT")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    git(env["records"], "init", "-q")
+    git(env["records"], "config", "user.email", "t@example.invalid")
+    git(env["records"], "config", "user.name", "t")
+    path = vault(env)
+    rec = write_record(env["records"], tool, path)
+    git(env["records"], "add", ".")
+    git(env["records"], "commit", "-q", "-m", "start")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    assert git(env["records"], "status", "--porcelain") == ""
+    assert "obsidian-vault-setup setup: v changed" in git(env["records"], "log", "-1", "--format=%s")
+    before = git(env["records"], "rev-parse", "HEAD")
+    run(tool, path, capsys)
+    assert git(env["records"], "rev-parse", "HEAD") == before   # a run that changed nothing commits nothing
+    assert rec
+
+
+def test_every_entry_is_a_valid_javascript_regular_expression(tool, env, app, capsys):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("skipped: node is not installed, so the JavaScript check cannot run")
+    path = livesync_vault(tool, env, app)
+    os.makedirs(os.path.join(path, "odd (dir) [x]-y+z"), exist_ok=True)
+    open(os.path.join(path, ".gitignore"), "w").write("odd (dir) [x]-y+z/\n")
+    run(tool, path, capsys)
+    entries = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"].split("|[]|")
+    script = "const e=JSON.parse(process.argv[1]); for (const p of e) { new RegExp(p); new RegExp(p, 'u'); } console.log('ok')"
+    out = subprocess.run([node, "-e", script, json.dumps(entries)], capture_output=True, text=True)
+    assert out.stdout.strip() == "ok", out.stderr
