@@ -1524,55 +1524,99 @@ def has_ignore_file(vault_path):
     return False
 
 
-def git_ignored(vault_path):
-    """Vault-relative paths git ignores (`dir/` for a whole folder), from git itself, so every ignore file is read as
-    git reads it: the vault's .gitignore files, a parent repository's, .git/info/exclude, and the global one.
+def git_environment():
+    """The environment git runs in: every GIT_* variable removed (a GIT_DIR or GIT_WORK_TREE set by a hook would
+    point git at another repository; verifier, round 3)."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
-    Fails closed (round 3, the lead designer's rule after the verifier's round 2): when a `.git` entry exists in the
-    vault's folder or above it, the vault is in a repository, and any non-zero answer from git (a bad config, an
-    unknown extension, a bad HEAD, a .git file pointing nowhere, git's refusal of a folder it calls of dubious
-    ownership, a missing git) stops the run before any list is written. A vault the repository ignores as a whole
-    stops too. Only a folder with no `.git` anywhere above it is read with a throwaway git folder, and there a git
-    failure stops the run when the folder holds a .gitignore. Raises Stop; returns the paths."""
+
+def nfc(path):
+    import unicodedata
+    return unicodedata.normalize("NFC", path)
+
+
+def name_forms(path):
+    """The forms of a path an entry must match: as stored on disk, composed (NFC) and decomposed (NFD)."""
+    import unicodedata
+    return list(dict.fromkeys([path, unicodedata.normalize("NFC", path), unicodedata.normalize("NFD", path)]))
+
+
+def _git(args, cwd=None, timeout=300):
+    """git with the scrubbed environment, -z output and unquoted paths. Returns the CompletedProcess."""
+    return subprocess.run(["git", "-c", "core.quotepath=false"] + args, capture_output=True, text=True,
+                          timeout=timeout, env=git_environment(), cwd=cwd or "/")
+
+
+def _rule_b_stop(what, out=None, error=None):
+    detail = error or ((out.stderr or out.stdout).strip() if out is not None else "") or "no answer"
+    return Stop(f"rule B cannot be computed: {what} ({detail.splitlines()[0][:160]}); no left-out list is written without it")
+
+
+def _clean(out, what):
+    """Rule B accepts only a clean answer: exit 0 and nothing on stderr (a warning counts: an unreadable .gitignore
+    is only a warning to git)."""
+    if out.returncode or out.stderr.strip():
+        raise _rule_b_stop(what, out)
+    return out
+
+
+def _whole_vault_ignored(vault_path, top):
+    """Stop when the repository ignores the vault's folder or one of the folders between it and the repository's
+    top: the message names the ignore file and line, and what a person can do (never git's own error text)."""
+    rel = os.path.relpath(os.path.realpath(vault_path), top)
+    if rel in (".", ""):
+        return
+    parts = rel.split(os.sep)
+    for i in range(1, len(parts) + 1):
+        folder = "/".join(parts[:i]) + "/"
+        try:
+            out = _git(["-C", top, "check-ignore", "-v", "--", folder], timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise _rule_b_stop("git could not run", error=f"{e.__class__.__name__}: {e}")
+        if out.returncode == 0 and out.stdout.strip():
+            source = out.stdout.strip().split("\t", 1)[0]   # <ignore file>:<line>:<pattern>
+            whole = "the vault's folder" if i == len(parts) else f"the folder {folder} above the vault"
+            raise Stop(f"git ignores {whole} ({source}): rule B would leave out the whole vault. To sync it, remove "
+                       f"that line from the ignore file; to keep it out, record the vault as not synced")
+        if out.returncode not in (0, 1) or out.stderr.strip():
+            raise _rule_b_stop("git could not say whether the vault's folder is ignored", out)
+
+
+def git_allowed(vault_path):
+    """Rule B as an allow-list (the lead designer's decision, round 4, after three rounds of leaks): the paths git
+    knows and does not ignore (tracked, plus untracked and not ignored), relative to the vault, composed (NFC). A
+    file on disk may sync only when its composed name is in this set, so a wrong or missing answer from git leaves a
+    file out and can never let one in. Returns None when rule B has nothing to read (no repository above the vault
+    and no .gitignore in it).
+
+    In a repository (a `.git` entry in the vault's folder or above it): git must answer cleanly (exit 0, nothing on
+    stderr) for the repository whose `.git` entry is nearest above the vault (a broken inner repository makes git
+    answer for the parent: verifier, round 3), and the vault's folder must not be ignored; otherwise Stop. Outside
+    any repository, a folder with a .gitignore is read with a throwaway git folder, under the same rules."""
     import tempfile
-    cmd = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", "--", "."]
-
-    def fail(what, out=None, error=None):
-        detail = error or ((out.stderr or out.stdout).strip() if out is not None else "") or "no answer"
-        return Stop(f"rule B cannot be computed: {what} ({detail.splitlines()[0][:160]}); "
-                    "no left-out list is written without it")
-
+    listing = ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."]
     marker = repository_marker(vault_path)
-    if marker:
-        try:
-            inside = subprocess.run(["git", "-C", vault_path, "rev-parse", "--is-inside-work-tree"],
-                                    capture_output=True, text=True, timeout=60)
-            if inside.returncode or inside.stdout.strip() != "true":
-                raise fail(f"git does not answer for the repository at {short(os.path.dirname(marker))}", inside)
-            out = subprocess.run(["git", "-C", vault_path] + cmd, capture_output=True, text=True, timeout=300)
-        except (OSError, subprocess.SubprocessError) as e:
-            raise fail("git could not run", error=f"{e.__class__.__name__}: {e}")
-        if out.returncode:
-            raise fail("git could not list what the repository ignores", out)
-    elif has_ignore_file(vault_path):
-        try:
+    try:
+        if marker:
+            expected = os.path.realpath(os.path.dirname(marker))
+            top = _clean(_git(["-C", vault_path, "rev-parse", "--show-toplevel"], timeout=60),
+                         f"git does not answer for the repository at {short(expected)}")
+            answered = os.path.realpath(top.stdout.strip())
+            if answered != expected:
+                raise _rule_b_stop(f"git answers for the repository at {short(answered)}, not for the one whose .git "
+                                   f"is nearest above the vault ({short(expected)})", error="the nearest repository is unreadable")
+            _whole_vault_ignored(vault_path, answered)
+            out = _clean(_git(["-C", vault_path] + listing), "git could not list what the repository ignores")
+        elif has_ignore_file(vault_path):
             with tempfile.TemporaryDirectory(prefix="ovs-gitignore-") as tmp:
-                init = subprocess.run(["git", "init", "-q", tmp], capture_output=True, text=True, timeout=60)
-                if init.returncode:
-                    raise fail("git could not make a throwaway folder to read the .gitignore files", init)
-                out = subprocess.run(["git", f"--git-dir={tmp}/.git", f"--work-tree={vault_path}", "-C", vault_path] + cmd,
-                                     capture_output=True, text=True, timeout=300)
-        except (OSError, subprocess.SubprocessError) as e:
-            raise fail("git could not run to read the .gitignore files", error=f"{e.__class__.__name__}: {e}")
-        if out.returncode:
-            raise fail("git could not read the .gitignore files", out)
-    else:
-        return []   # no repository and no ignore file: rule B has nothing to read
-    paths = [p for p in out.stdout.split("\0") if p]
-    if any(p.rstrip("/") in (".", "") for p in paths):
-        raise Stop("git ignores this whole vault (an ignore file of a repository it is in): rule B would leave out "
-                   "everything; stopped for a person to decide")
-    return [p for p in paths if not p.startswith((".git/", ".obsidian/")) and p not in (".git", ".obsidian")]
+                _clean(_git(["init", "-q", tmp], timeout=60), "git could not make a throwaway folder to read the .gitignore files")
+                out = _clean(_git([f"--git-dir={tmp}/.git", f"--work-tree={vault_path}", "-C", vault_path] + listing),
+                             "git could not read the .gitignore files")
+        else:
+            return None
+    except (OSError, subprocess.SubprocessError) as e:
+        raise _rule_b_stop("git could not run", error=f"{e.__class__.__name__}: {e}")
+    return {nfc(p.rstrip("/")) for p in out.stdout.split("\0") if p}
 
 
 def _ext(name):
@@ -1637,9 +1681,13 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
             refused.append((p, "include cannot be honoured: a pattern of the list covers it"))
     leave_out = {p for p in choices.get("leave_out") or []}
 
-    ignored = git_ignored(vault_path)
-    ignored_dirs = {p.rstrip("/") for p in ignored if p.endswith("/")}
-    ignored_files = {p for p in ignored if not p.endswith("/")}
+    allowed = git_allowed(vault_path)          # None: rule B has nothing to read
+    allowed_dirs = set()
+    if allowed is not None:
+        for p in allowed:
+            parts = p.split("/")
+            for i in range(1, len(parts)):
+                allowed_dirs.add("/".join(parts[:i]))
     per_path = []   # (rel, is_dir, why) in walk order
     undecided = []
 
@@ -1667,11 +1715,12 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
             if rel in leave_out or under(rel, leave_out):
                 per_path.append((rel, True, "F: the vault's own file (leave_out)"))
                 continue
-            if rel in ignored_dirs or under(rel, ignored_dirs):
-                per_path.append((rel, True, "B: git ignores it"))
-                continue
-            if os.path.exists(os.path.join(full, ".git")):
+            if os.path.lexists(os.path.join(full, ".git")):
                 undecided.append({"path": rel + "/", "bytes": _tree_bytes(full), "rule": "G: a git repository inside the vault"})
+                continue
+            if allowed is not None and nfc(rel) not in allowed_dirs and nfc(rel) not in allowed:
+                if _has_files(full):
+                    per_path.append((rel, True, "B: git does not list it as tracked or not ignored"))
                 continue
             try:
                 names = os.listdir(full)
@@ -1700,8 +1749,8 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
                 if rel in leave_out:
                     per_path.append((rel, False, "F: the vault's own file (leave_out)"))
                     continue
-                if rel in ignored_files:
-                    per_path.append((rel, False, "B: git ignores it"))
+                if allowed is not None and nfc(rel) not in allowed:
+                    per_path.append((rel, False, "B: git does not list it as tracked or not ignored"))
                     continue
                 protected = any(p.search(rel) for p in never) or (ext in images and size <= image_max)
                 if ext in images and size > image_max:
@@ -1731,13 +1780,20 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
     for d in listed:
         undecided.append({"path": d + "/", "bytes": sizes[d], "rule": f"G: a folder over {folder_max / mb:g} MB"})
     for rel, is_dir, why in per_path:
-        add(path_entry(rel, is_dir), why)
+        for form in name_forms(rel):
+            add(path_entry(form, is_dir), why)
     for item in sorted(undecided, key=lambda u: u["path"]):
-        if item["bytes"] is None:
-            continue   # an ignore file that could not be read leaves nothing out by itself; it is listed
-        add(path_entry(item["path"], item["path"].endswith("/")), item["rule"])
+        for form in name_forms(item["path"].rstrip("/")):
+            add(path_entry(form, item["path"].endswith("/")), item["rule"])
     return {"entries": entries, "reasons": reasons, "undecided": sorted(undecided, key=lambda u: u["path"]),
             "refused": refused, "includes": sorted(includes)}
+
+
+def _has_files(folder):
+    for _dirpath, _dirnames, filenames in os.walk(folder, followlinks=False):
+        if filenames:
+            return True
+    return False
 
 
 def _tree_bytes(folder):

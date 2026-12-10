@@ -433,7 +433,9 @@ def test_rule_b_a_vault_its_parent_repository_ignores_whole_stops(tool, tmp_path
     touch(tmp_path, "vault/secret-notes.md")
     with pytest.raises(tool.Stop) as caught:
         tool.compute_left_out(str(tmp_path / "vault"), RULES)
-    assert "ignores this whole vault" in str(caught.value)
+    message = str(caught.value)
+    assert "git ignores the vault's folder (.gitignore:1:vault/)" in message
+    assert "remove that line" in message and "record the vault as not synced" in message
 
 
 def test_rule_b_a_vault_inside_a_broken_parent_repository_stops(tool, tmp_path):
