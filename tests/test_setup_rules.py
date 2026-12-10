@@ -192,10 +192,45 @@ def test_rule_g_an_image_over_5_mb_and_media_over_20_mb_are_left_out_and_listed(
     assert not left_out(r, "video/clip.mp4")
 
 
-def test_rule_g_an_ignore_file_git_cannot_read_is_listed(tool, tmp_path, monkeypatch):
-    monkeypatch.setattr(tool, "git_ignored", lambda path: ([], "git failed"))
+def test_rule_b_a_repository_whose_git_fails_stops_with_no_list(tool, tmp_path, monkeypatch):
+    """Round 2 (the lead designer's decision): rule B cannot be computed, so no list is computed at all."""
+    repo(tmp_path)
+    (tmp_path / ".gitignore").write_text("secret.md\n")
+    touch(tmp_path, "secret.md")
+    monkeypatch.setenv("PATH", str(tmp_path / "no-git-here"))
+    with pytest.raises(tool.Stop) as caught:
+        tool.compute_left_out(str(tmp_path), RULES)
+    assert "rule B cannot be computed" in str(caught.value)
+
+
+def test_rule_b_no_git_and_nothing_for_git_to_read_is_no_stop(tool, tmp_path, monkeypatch):
+    touch(tmp_path, "notes/a.md")
+    monkeypatch.setenv("PATH", str(tmp_path / "no-git-here"))
     r = tool.compute_left_out(str(tmp_path), RULES)
-    assert undecided(r)[".gitignore"]["rule"].startswith("G: .gitignore not translated")
+    assert not left_out(r, "notes/a.md")
+
+
+def test_rule_g_a_big_folder_beside_a_big_child_is_left_out_whole(tool, tmp_path):
+    """Verifier, round 1, failure 1: 300 MB directly in exports/ and 110 MB in exports/sub/."""
+    for i in range(30):
+        touch(tmp_path, f"exports/f{i}.txt", 10 * MB)
+    for i in range(11):
+        touch(tmp_path, f"exports/sub/g{i}.txt", 10 * MB)
+    r = tool.compute_left_out(str(tmp_path), RULES)
+    u = undecided(r)
+    assert "exports/" in u and u["exports/"]["bytes"] == 410 * MB
+    assert "exports/sub/" not in u                      # covered by its parent's entry
+    assert left_out(r, "exports/f0.txt") and left_out(r, "exports/sub/g0.txt")
+
+
+def test_rule_g_a_big_child_in_a_small_folder_leaves_out_the_child_only(tool, tmp_path):
+    for i in range(5):
+        touch(tmp_path, f"exports/f{i}.txt", 10 * MB)
+    for i in range(11):
+        touch(tmp_path, f"exports/sub/g{i}.txt", 10 * MB)
+    r = tool.compute_left_out(str(tmp_path), RULES)
+    assert "exports/sub/" in undecided(r) and "exports/" not in undecided(r)
+    assert not left_out(r, "exports/f0.txt")
 
 
 def test_rule_g_a_path_john_confirmed_for_inclusion_is_neither_left_out_nor_listed(tool, tmp_path):
@@ -284,6 +319,9 @@ def test_vault_file_good(tool, tmp_path):
     ("version: 1\ncode: maybe\n", "`code` must be"),
     ("version: 1\ninclude: ['../outside']\n", "inside the vault"),
     ("version: 1\nleave_out: ['/etc']\n", "inside the vault"),
+    ("version: 1\nextra: '^planner/'\n", "`extra` must be a list"),
+    ("version: 1\nextra: [1, 2]\n", "`extra` must be a list"),
+    ("version: 1\nextra: ['']\n", "`extra` must be a list"),
 ])
 def test_vault_file_refusals(tool, tmp_path, text, words):
     write_file(tmp_path, text)
@@ -311,3 +349,17 @@ def test_settings_omit_list_keeps_plugin_data_per_device_except_the_allow_list(t
     assert any(re.search(e, ".obsidian/plugins/obsidian-git/main.js") for e in final)
     assert any(re.search(e, ".obsidian/plugins/desk-only/main.js") for e in final)
     assert all("," not in e for e in final)
+
+
+def test_vault_file_that_is_not_a_plain_file_refused(tool, tmp_path):
+    (tmp_path / ".vault-sync.yaml").mkdir()
+    with pytest.raises(tool.Stop) as caught:
+        tool.read_vault_file(str(tmp_path))
+    assert "not a plain file" in str(caught.value)
+
+
+def test_vault_file_over_64_kb_refused(tool, tmp_path):
+    write_file(tmp_path, "version: 1\n# " + "x" * (64 * 1024) + "\n")
+    with pytest.raises(tool.Stop) as caught:
+        tool.read_vault_file(str(tmp_path))
+    assert "over 64 KB" in str(caught.value)

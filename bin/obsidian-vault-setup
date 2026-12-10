@@ -762,12 +762,16 @@ def setup(path, profile, extras, register, roster, lastwritten=None, result=None
             continue
         wanted_on = plugin_id in to_enable
         was_on = plugin_id in enabled_plugins(name)
+        if wanted_on and lastwritten is not None:
+            wanted_on = lastwritten.may_enable(plugin_id, was_on)   # off by hand after the tool switched it on: stays off
         settings = p.get("settings")
         if settings and lastwritten is not None:
             settings = lastwritten.plan("plugin", plugin_id, settings)
         if settings:
             # The plugin saves its own settings, so it must be loaded: switch on, save, then restore.
             if not was_on:
+                if wanted_on and lastwritten is not None:
+                    lastwritten.announce_enable(plugin_id)   # it stays on: the switch is announced first
                 cli("plugin:enable", f"id={plugin_id}", vault=name)
                 time.sleep(2)
             saved = apply_settings(name, plugin_id, settings, p.get("settings_save"))
@@ -780,8 +784,17 @@ def setup(path, profile, extras, register, roster, lastwritten=None, result=None
             if not was_on and not wanted_on:
                 cli("plugin:disable", f"id={plugin_id}", vault=name)
         if wanted_on and plugin_id not in enabled_plugins(name):
+            if lastwritten is not None:
+                lastwritten.announce_enable(plugin_id)
             cli("plugin:enable", f"id={plugin_id}", vault=name)
-            report.append(f"enabled {plugin_id}")
+            if lastwritten is None:
+                report.append(f"enabled {plugin_id}")
+            elif lastwritten.confirm_enabled(plugin_id):
+                report.append(f"enabled {plugin_id}")
+            else:
+                handoffs.append(f"{plugin_id}: switched on, but community-plugins.json does not list it")
+        elif wanted_on and not was_on and lastwritten is not None:
+            lastwritten.confirm_enabled(plugin_id)   # switched on above for its settings, and left on
     # Core-plugin settings (every vault, plus the profile's own): Obsidian writes `.obsidian/<id>.json` itself.
     for plugin_id, settings in core_settings_for(manifest, profile).items():
         if lastwritten is not None:
@@ -1307,6 +1320,50 @@ class LastWritten:
         self._statuses = {k: status for _p, _d, k, status in to_write}
         return nest([(path, default) for path, default, _k, _s in to_write])
 
+    def _on_disk(self, plugin_id):
+        try:
+            with open(os.path.join(self.vault_path, ".obsidian", "community-plugins.json"), encoding="utf-8") as f:
+                return plugin_id in json.load(f)
+        except (OSError, ValueError):
+            return False
+
+    def may_enable(self, plugin_id, is_on):
+        """A plugin of the profile is a managed setting too (the lead designer's decision, round 2, 2026-12-10): one
+        the tool switched on that a person later switched off stays off, reported once as set by hand. One that is
+        on is adopted; one that was never switched on by the tool is switched on. Returns whether to switch it on."""
+        k = f"enabled:{plugin_id}"
+        if k in self.pending:
+            if self.pending.pop(k) is True and is_on:
+                self.last[k] = True
+                self.events.append(("finished", k, True))
+        if is_on:
+            if self.last.get(k) is not True:
+                self.last[k] = True
+                self.events.append(("adopted", k, True))
+            self.kept.pop(k, None)
+            return True
+        if self.last.get(k) is True:
+            if self.kept.get(k) is not False:
+                self.kept[k] = False
+                self.events.append(("kept: set by hand", k, False))
+            return False
+        return True
+
+    def announce_enable(self, plugin_id):
+        self.pending[f"enabled:{plugin_id}"] = True
+        self.persist()
+
+    def confirm_enabled(self, plugin_id, tries=5):
+        k = f"enabled:{plugin_id}"
+        for _ in range(tries):
+            if self._on_disk(plugin_id):
+                self.pending.pop(k, None)
+                self.last[k] = True
+                self.events.append(("written", k, True))
+                return True
+            time.sleep(0.4)
+        return False
+
     def confirm(self, kind, plugin_id, written, tries=5):
         """Read each written value back from its file; a value that is there moves from pending to last written.
         Returns the keys that did not read back (they stay announced; the next run settles them)."""
@@ -1418,14 +1475,32 @@ def path_entry(rel, is_dir):
     return "^" + _escape(rel.rstrip("/")) + ("\\/" if is_dir else "$")
 
 
+def _in_repository_or_has_ignore_file(vault_path):
+    """True when the folder is in a git repository (a .git here or above) or holds a .gitignore anywhere: then
+    rule B must be computed, and a git that fails or is missing stops the run."""
+    folder = os.path.realpath(vault_path)
+    while True:
+        if os.path.exists(os.path.join(folder, ".git")):
+            return True
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            break
+        folder = parent
+    for dirpath, dirnames, filenames in os.walk(vault_path, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in WALK_PRUNE]
+        if ".gitignore" in filenames:
+            return True
+    return False
+
+
 def git_ignored(vault_path):
     """Vault-relative paths git ignores (`dir/` for a whole folder), from git itself, so every .gitignore line is
     read as git reads it. A folder that is not a repository is read with a throwaway git folder outside it.
     Returns (paths, error or None)."""
     import tempfile
     cmd = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", "--", "."]
-    inside = subprocess.run(["git", "-C", vault_path, "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
     try:
+        inside = subprocess.run(["git", "-C", vault_path, "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
         if inside.returncode == 0 and inside.stdout.strip() == "true":
             out = subprocess.run(["git", "-C", vault_path] + cmd, capture_output=True, text=True, timeout=300)
         else:
@@ -1434,7 +1509,7 @@ def git_ignored(vault_path):
                 out = subprocess.run(["git", f"--git-dir={tmp}/.git", f"--work-tree={vault_path}", "-C", vault_path] + cmd,
                                      capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.SubprocessError) as e:
-        return [], f"git could not read the ignore files ({e.__class__.__name__})"
+        return [], f"git could not read the ignore files ({e.__class__.__name__}: {e})"[:200]
     if out.returncode:
         return [], (out.stderr.strip() or "git failed")[:200]
     paths = [p for p in out.stdout.split("\0") if p]
@@ -1513,8 +1588,11 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
         parts = rel.split("/")
         return any("/".join(parts[:i]) in folders for i in range(1, len(parts) + 1))
 
-    if git_error:
-        undecided.append({"path": ".gitignore", "bytes": None, "rule": f"G: .gitignore not translated ({git_error})"})
+    if git_error and _in_repository_or_has_ignore_file(vault_path):
+        # Rule B cannot be computed, and a list without it could upload what git keeps private: no list at all
+        # (the lead designer's decision, round 2, 2026-12-10).
+        raise Stop(f"rule B cannot be computed: git could not list what this repository ignores ({git_error}); "
+                   "no left-out list is written without it")
 
     sizes = {}      # folder -> bytes that would sync
     tracked_dirs = []
@@ -1585,10 +1663,19 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
             for i in range(1, len(parts) + 1):
                 folder = "/".join(parts[:i])
                 sizes[folder] = sizes.get(folder, 0) + size
-    over = [d for d in tracked_dirs if sizes.get(d, 0) > folder_max and d not in includes]
+    # The smallest folders over the limit, deepest first; a folder whose children over the limit are listed is
+    # judged again on what is left of it (its own files and its other children), and when that is still over the
+    # limit it is listed itself, in place of its listed children (verifier, round 1: 300 MB directly in exports/
+    # beside 110 MB in exports/sub/ left the 300 MB in).
+    over = sorted((d for d in tracked_dirs if sizes.get(d, 0) > folder_max and d not in includes),
+                  key=lambda d: -d.count("/"))
+    listed = []
     for d in over:
-        if not any(o != d and o.startswith(d + "/") for o in over):   # the smallest folders over the limit
-            undecided.append({"path": d + "/", "bytes": sizes[d], "rule": f"G: a folder over {folder_max / mb:g} MB"})
+        inside = [c for c in listed if c.startswith(d + "/")]
+        if sizes[d] - sum(sizes[c] for c in inside) > folder_max:
+            listed = [c for c in listed if c not in inside] + [d]
+    for d in listed:
+        undecided.append({"path": d + "/", "bytes": sizes[d], "rule": f"G: a folder over {folder_max / mb:g} MB"})
     for rel, is_dir, why in per_path:
         add(path_entry(rel, is_dir), why)
     for item in sorted(undecided, key=lambda u: u["path"]):
@@ -1860,14 +1947,26 @@ def run_setup(path, args):
                 out.append(f"include {p}: {why}")
             version, ls = livesync_state(path)
             current_list = (ls or {}).get("syncIgnoreRegEx") or ""
-            from_plugin = "filter_written" not in block
-            previous = block.get("filter_written") if not from_plugin else [e for e in current_list.split(LIVESYNC_SEPARATOR) if e]
-            final, kept, added, dropped = merge_left_out(previous, from_plugin, computed["entries"],
-                                                         rules.get("retired"), computed["includes"])
-            settings_final, settings_added = settings_omit_list(path, rules, (ls or {}).get("syncInternalFilesIgnorePatterns"))
+            # The one-way base (D2 section 3; the lead designer's decisions of 2026-12-10, rounds 1 and 2): what the
+            # tool wrote, what it recorded for the join on a vault without LiveSync, and every entry in LiveSync's own
+            # list, on every run. Only retired entries and John's confirmed Include leave it.
+            ours = list(block.get("filter_written") or []) + list((block.get("filter_pending") or {}).get("left_out") or [])
+            in_plugin = [e for e in current_list.split(LIVESYNC_SEPARATOR) if e]
+            previous = list(dict.fromkeys(ours + in_plugin))
+            final, _kept, added, dropped = merge_left_out(previous, False, computed["entries"],
+                                                          rules.get("retired"), computed["includes"])
+            from_plugin = [e for e in in_plugin if e in final and e not in ours and e not in computed["entries"]]
+            kept = list(dict.fromkeys(list(rec.fm.get("filter_kept") or []) + from_plugin))
+            settings_current = ", ".join(dict.fromkeys(
+                [e.strip() for e in ((ls or {}).get("syncInternalFilesIgnorePatterns") or "").split(",") if e.strip()]
+                + list(block.get("settings_omit_written") or [])
+                + list((block.get("filter_pending") or {}).get("settings_omit") or [])))
+            settings_final, settings_added = settings_omit_list(path, rules, settings_current)
             rec.set("filter_undecided", [undecided_line(u) for u in computed["undecided"]])
-            if from_plugin:
+            if kept != list(rec.fm.get("filter_kept") or []):
                 rec.set("filter_kept", kept)
+            if from_plugin:
+                rec.log(f"kept from the plugin's list (not written by setup): {json.dumps(from_plugin)}")
             if dropped:
                 rec.set("filter_dropped", list(dict.fromkeys(list(rec.fm.get("filter_dropped") or []) + dropped)))
                 rec.log(f"dropped from the left-out list: {json.dumps(dropped)}")
@@ -1881,7 +1980,7 @@ def run_setup(path, args):
                                           f"(known: {', '.join(map(str, rules.get('livesync_known') or [])) or 'none'})")
             elif LIVESYNC not in community_enabled_on_disk(path):
                 return stop("3-left-out", "LiveSync is installed but switched off here; setup never switches it on")
-            elif joined != current_list or settings_joined != (ls or {}).get("syncInternalFilesIgnorePatterns"):
+            elif joined != current_list or settings_joined != ((ls or {}).get("syncInternalFilesIgnorePatterns") or ""):
                 reply = livesync_write(name, {"syncIgnoreRegEx": joined, "syncInternalFilesIgnorePatterns": settings_joined})
                 if not reply.startswith("OK"):
                     return stop("3-left-out", f"LiveSync's settings call answered {reply or 'nothing'!r}")
@@ -1904,7 +2003,7 @@ def run_setup(path, args):
             for label, items in (("kept", [e for e in final if e not in added]), ("added", added), ("dropped", dropped)):
                 print(f"  {label} ({len(items)}):")
                 for e in items:
-                    print(f"    {e}    [{computed['reasons'].get(e, 'kept from the plugin list' if from_plugin else 'written before')}]")
+                    print(f"    {e}    [{computed['reasons'].get(e, 'kept from the plugin list' if e in kept else 'written before')}]")
             if computed["undecided"]:
                 print(f"  undecided, left out and listed on the record ({len(computed['undecided'])}):")
                 for u in computed["undecided"]:
