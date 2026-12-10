@@ -910,7 +910,7 @@ LIVESYNC = "obsidian-livesync"
 LIVESYNC_SEPARATOR = "|[]|"               # how LiveSync joins syncIgnoreRegEx entries
 SETUP_HEADING = "## Setup state"
 STOP_POLICIES = ("hold", "never", "obsidian-sync")
-WALK_PRUNE = {".git", ".obsidian", ".trash"}
+WALK_PRUNE = {".git", ".obsidian"}   # .obsidian is the settings omit list's; .trash is judged like any folder (round 5)
 LOCK_WAIT_DEFAULT = 30.0
 
 
@@ -1541,14 +1541,75 @@ def name_forms(path):
     return list(dict.fromkeys([path, unicodedata.normalize("NFC", path), unicodedata.normalize("NFD", path)]))
 
 
-def _git(args, cwd=None, timeout=300):
-    """git with the scrubbed environment, -z output and unquoted paths. Returns the CompletedProcess."""
-    return subprocess.run(["git", "-c", "core.quotepath=false"] + args, capture_output=True, text=True,
-                          timeout=timeout, env=git_environment(), cwd=cwd or "/")
+def _text(data):
+    return data.decode("utf-8", "replace") if isinstance(data, bytes) else (data or "")
+
+
+def _git(args, cwd=None, timeout=300, binary=False):
+    """git with the scrubbed environment, -z output and unquoted paths, read as bytes (round 5: in text mode Python
+    turns a carriage return inside a name into a line feed). stderr comes back as text; stdout as bytes when
+    `binary`, else as text."""
+    out = subprocess.run(["git", "-c", "core.quotepath=false"] + args, capture_output=True,
+                         timeout=timeout, env=git_environment(), cwd=cwd or "/")
+    stdout = out.stdout if binary else (out.stdout.decode("utf-8", "surrogateescape") if isinstance(out.stdout, bytes) else out.stdout)
+    return subprocess.CompletedProcess(out.args, out.returncode, stdout, _text(out.stderr))
+
+
+def split_names(data):
+    """git's -z output split on NUL only, each name decoded after the split (surrogateescape keeps any byte)."""
+    if isinstance(data, str):
+        data = data.encode("utf-8", "surrogateescape")
+    return [part.decode("utf-8", "surrogateescape") for part in data.split(b"\0") if part]
+
+
+def case_insensitive(vault_path):
+    """True when the vault's own volume ignores case: an existing entry's name with its case swapped resolves to the
+    same file (checked once per run, on the vault's first entry with a cased letter, else on the vault's folder)."""
+    try:
+        names = sorted(os.listdir(vault_path))
+    except OSError:
+        names = []
+    candidates = [os.path.join(vault_path, n) for n in names if n.swapcase() != n]
+    base = os.path.basename(os.path.realpath(vault_path))
+    if base.swapcase() != base:
+        candidates.append(os.path.realpath(vault_path))
+    for path in candidates[:1]:
+        flipped = os.path.join(os.path.dirname(path), os.path.basename(path).swapcase())
+        try:
+            a, b = os.lstat(path), os.lstat(flipped)
+        except OSError:
+            return False
+        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+    return False
+
+
+def same_entry(a, b):
+    """True when two paths lead to the same entry on disk, never following a link (device and inode of lstat)."""
+    try:
+        x, y = os.lstat(a), os.lstat(b)
+    except OSError:
+        return False
+    return (x.st_dev, x.st_ino) == (y.st_dev, y.st_ino)
+
+
+def name_key(case_folded):
+    """The bucket a name is compared in: composed (NFC), and case-folded too on a volume that ignores case (round 5:
+    a case-only rename on such a volume left tracked notes out for good). A case-folded match counts only when the
+    volume itself says the two names are one entry (same_entry), so a fold wider than the volume's (Python folds ß
+    to ss) can never let a file in."""
+    if case_folded:
+        return lambda name: nfc(name).casefold()
+    return nfc
+
+
+def link_entry(rel):
+    """One entry for a symbolic link's own name that also covers everything beneath it (a link to a folder is a
+    folder to LiveSync, a link to a file a file)."""
+    return "^" + _escape(rel.rstrip("/")) + "(\\/|$)"
 
 
 def _rule_b_stop(what, out=None, error=None):
-    detail = error or ((out.stderr or out.stdout).strip() if out is not None else "") or "no answer"
+    detail = error or (_text(out.stderr or out.stdout).strip() if out is not None else "") or "no answer"
     return Stop(f"rule B cannot be computed: {what} ({detail.splitlines()[0][:160]}); no left-out list is written without it")
 
 
@@ -1606,17 +1667,17 @@ def git_allowed(vault_path):
                 raise _rule_b_stop(f"git answers for the repository at {short(answered)}, not for the one whose .git "
                                    f"is nearest above the vault ({short(expected)})", error="the nearest repository is unreadable")
             _whole_vault_ignored(vault_path, answered)
-            out = _clean(_git(["-C", vault_path] + listing), "git could not list what the repository ignores")
+            out = _clean(_git(["-C", vault_path] + listing, binary=True), "git could not list what the repository ignores")
         elif has_ignore_file(vault_path):
             with tempfile.TemporaryDirectory(prefix="ovs-gitignore-") as tmp:
                 _clean(_git(["init", "-q", tmp], timeout=60), "git could not make a throwaway folder to read the .gitignore files")
-                out = _clean(_git([f"--git-dir={tmp}/.git", f"--work-tree={vault_path}", "-C", vault_path] + listing),
+                out = _clean(_git([f"--git-dir={tmp}/.git", f"--work-tree={vault_path}", "-C", vault_path] + listing, binary=True),
                              "git could not read the .gitignore files")
         else:
             return None
     except (OSError, subprocess.SubprocessError) as e:
         raise _rule_b_stop("git could not run", error=f"{e.__class__.__name__}: {e}")
-    return {nfc(p.rstrip("/")) for p in out.stdout.split("\0") if p}
+    return [p.rstrip("/") for p in split_names(out.stdout)]
 
 
 def _ext(name):
@@ -1681,13 +1742,30 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
             refused.append((p, "include cannot be honoured: a pattern of the list covers it"))
     leave_out = {p for p in choices.get("leave_out") or []}
 
-    allowed = git_allowed(vault_path)          # None: rule B has nothing to read
-    allowed_dirs = set()
+    listed = git_allowed(vault_path)           # None: rule B has nothing to read
+    folded = case_insensitive(vault_path)
+    fold = name_key(True)
+    allowed = None if listed is None else {nfc(p) for p in listed}
+    allowed_dirs, by_fold, dirs_by_fold = set(), {}, {}
     if allowed is not None:
         for p in allowed:
+            by_fold.setdefault(fold(p), []).append(p)
             parts = p.split("/")
             for i in range(1, len(parts)):
-                allowed_dirs.add("/".join(parts[:i]))
+                d = "/".join(parts[:i])
+                allowed_dirs.add(d)
+                dirs_by_fold.setdefault(fold(d), []).append(d)
+
+    def listed_path(rel, folder=False):
+        """Rule B's test: git lists this name (a folder: git lists something beneath it). Exact in composed form;
+        on a volume that ignores case, a case-only difference counts when the volume says it is the same entry."""
+        n = nfc(rel)
+        if n in allowed or (folder and n in allowed_dirs):
+            return True
+        if not folded:
+            return False
+        candidates = by_fold.get(fold(n), []) + (dirs_by_fold.get(fold(n), []) if folder else [])
+        return any(same_entry(os.path.join(vault_path, rel), os.path.join(vault_path, c)) for c in candidates)
     per_path = []   # (rel, is_dir, why) in walk order
     undecided = []
 
@@ -1705,7 +1783,12 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
         for d in sorted(dirnames):
             rel = f"{rel_dir}/{d}" if rel_dir else d
             full = os.path.join(dirpath, d)
-            if (not rel_dir and d in WALK_PRUNE) or d == ".git" or os.path.islink(full):
+            if (not rel_dir and d in WALK_PRUNE) or d == ".git":
+                continue
+            if os.path.islink(full):
+                # Rule B judges a link by its own name and never follows it; the other rules skip links.
+                if allowed is not None and rel not in includes and not listed_path(rel):
+                    per_path.append((rel, "link", "B: a symbolic link git does not list"))
                 continue
             if rel in includes:
                 keep.append(d)
@@ -1718,7 +1801,7 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
             if os.path.lexists(os.path.join(full, ".git")):
                 undecided.append({"path": rel + "/", "bytes": _tree_bytes(full), "rule": "G: a git repository inside the vault"})
                 continue
-            if allowed is not None and nfc(rel) not in allowed_dirs and nfc(rel) not in allowed:
+            if allowed is not None and not listed_path(rel, folder=True):
                 if _has_files(full):
                     per_path.append((rel, True, "B: git does not list it as tracked or not ignored"))
                 continue
@@ -1736,7 +1819,11 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
         for name in sorted(filenames):
             rel = f"{rel_dir}/{name}" if rel_dir else name
             full = os.path.join(dirpath, name)
-            if os.path.islink(full) or (not rel_dir and name == VAULT_FILE):
+            if not rel_dir and name == VAULT_FILE:
+                continue
+            if os.path.islink(full):
+                if allowed is not None and rel not in includes and not listed_path(rel):
+                    per_path.append((rel, "link", "B: a symbolic link git does not list"))
                 continue
             try:
                 size = os.lstat(full).st_size
@@ -1749,7 +1836,7 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
                 if rel in leave_out:
                     per_path.append((rel, False, "F: the vault's own file (leave_out)"))
                     continue
-                if allowed is not None and nfc(rel) not in allowed:
+                if allowed is not None and not listed_path(rel):
                     per_path.append((rel, False, "B: git does not list it as tracked or not ignored"))
                     continue
                 protected = any(p.search(rel) for p in never) or (ext in images and size <= image_max)
@@ -1781,7 +1868,7 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
         undecided.append({"path": d + "/", "bytes": sizes[d], "rule": f"G: a folder over {folder_max / mb:g} MB"})
     for rel, is_dir, why in per_path:
         for form in name_forms(rel):
-            add(path_entry(form, is_dir), why)
+            add(link_entry(form) if is_dir == "link" else path_entry(form, is_dir), why)
     for item in sorted(undecided, key=lambda u: u["path"]):
         for form in name_forms(item["path"].rstrip("/")):
             add(path_entry(form, item["path"].endswith("/")), item["rule"])
@@ -1790,8 +1877,10 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
 
 
 def _has_files(folder):
-    for _dirpath, _dirnames, filenames in os.walk(folder, followlinks=False):
-        if filenames:
+    """True when anything LiveSync could send is beneath the folder: a file, or a symbolic link (a link to a folder
+    is listed among folders and would otherwise look like nothing; round 5)."""
+    for dirpath, dirnames, filenames in os.walk(folder, followlinks=False):
+        if filenames or any(os.path.islink(os.path.join(dirpath, d)) for d in dirnames):
             return True
     return False
 
