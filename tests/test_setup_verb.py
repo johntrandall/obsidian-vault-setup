@@ -623,14 +623,70 @@ def test_a_plugin_switched_off_by_hand_after_the_tool_switched_it_on_stays_off(t
     assert "kept: set by hand" not in out
 
 
-def test_an_old_vault_with_a_profile_plugin_off_gets_it_switched_on(tool, env, app, capsys):
-    """Never switched on by the tool, so not set by hand: switched on, as before."""
+def test_an_old_vault_with_a_profile_plugin_installed_and_off_keeps_it_off(tool, env, app, capsys):
+    """Round 3 (the lead designer's decision): with no memory, an existing state counts as set by hand (D2 section 2,
+    "A first run on an old vault ... every existing value counts as set by hand and is kept")."""
     path = vault(env)
     write_record(env["records"], tool, path)
     app.add_vault(path)
     app.install("v", "window-title", data={"template": "{{vault}} · {{note}}"})
-    run(tool, path, capsys)
+    code, out = run(tool, path, capsys)
+    assert "window-title" not in app.enabled_plugins("v")
+    assert "kept: set by hand: enabled:window-title = false" in out
+    assert ("install", "track-changes") in app.calls          # the roster plugin the run installs (off: not in the profile)
+    code, out = run(tool, path, capsys, adopt_defaults=True)
+    assert "window-title" in app.enabled_plugins("v")        # --adopt-defaults switches it on deliberately
+
+
+def test_with_no_records_folder_a_plugin_switched_off_stays_off(tool, env, app, capsys, monkeypatch):
+    monkeypatch.setenv("OBSIDIAN_VAULT_SETUP_RECORDS", "none")
+    path = vault(env)
+    run(tool, path, capsys)                       # a fresh folder: the run installs and switches on
     assert "window-title" in app.enabled_plugins("v")
+    app._set_enabled("v", "window-title", False)  # a person switches it off
+    app.calls.clear()
+    code, out = run(tool, path, capsys)
+    assert "window-title" not in app.enabled_plugins("v")
+    assert ("plugin:enable", "window-title") not in app.calls
+    assert "kept: set by hand: enabled:window-title = false" in out
+
+
+def test_a_run_cut_off_while_a_plugin_is_on_only_for_its_settings_switches_it_back_off(tool, env, app, capsys):
+    """Round 3: the temporary switch-on is announced, and the next run undoes it before anything else."""
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    run(tool, path, capsys)
+    app._set_enabled("v", "track-changes", False)            # switched off by hand
+    with open(tool.MANIFEST) as f:
+        manifest = yaml.safe_load(f)
+    manifest["plugins"]["track-changes"]["settings"]["localAuthorName"] = "J. Randall"   # a new default to save
+    with open(tool.MANIFEST, "w") as f:
+        yaml.safe_dump(manifest, f, allow_unicode=True)
+    app.fail["apply_settings"] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        tool.run_setup(path, args(path))
+    assert "track-changes" in app.enabled_plugins("v")      # cut off while on for the save
+    _fm, block, _ = record_of(tool, env, path)
+    assert block["pending"].get("temporarily_on:track-changes") is True
+    code, out = run(tool, path, capsys)
+    assert "track-changes" not in app.enabled_plugins("v")
+    assert "switched track-changes back off" in out
+    _fm, block, _ = record_of(tool, env, path)
+    assert "temporarily_on:track-changes" not in block["pending"]
+
+
+def test_the_intent_of_a_settings_write_is_on_the_record_before_the_write(tool, env, app, capsys):
+    """A plugin already on: only the settings write is announced (no switch-on to carry the intent with it)."""
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    app.add_vault(path)
+    app.install("v", "window-title")
+    app._set_enabled("v", "window-title", True)
+    app.fail["apply_settings"] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        tool.run_setup(path, args(path))
+    _fm, block, _ = record_of(tool, env, path)
+    assert block["pending"] == {"plugin:window-title:template": "{{vault}} · {{note}}"}
 
 
 def test_nothing_of_the_tools_state_is_written_under_dot_obsidian(tool, env, app, capsys):
@@ -670,3 +726,22 @@ def test_the_setup_tools_record_commit_is_tried_once_more_when_it_meets_another(
     assert rec.commit("m") is None
     assert len(calls) == 2
     assert rec_path
+
+
+@pytest.mark.parametrize("breakage", ["config", "head"])
+def test_a_broken_repository_stops_the_run_with_no_list_written(tool, env, app, capsys, breakage):
+    """The verifier's round-2 failure, end to end: a repository ignoring secret-notes.md, git broken, exit 2."""
+    path = livesync_vault(tool, env, app)
+    git(path, "init", "-q")
+    open(os.path.join(path, ".gitignore"), "w").write("secret-notes.md\n")
+    open(os.path.join(path, "secret-notes.md"), "w").write("s")
+    if breakage == "config":
+        open(os.path.join(path, ".git", "config"), "w").write("[core\n bad = \n")
+    else:
+        open(os.path.join(path, ".git", "HEAD"), "w").write("garbage\n")
+    code, out = run(tool, path, capsys)
+    assert code == 2 and "rule B cannot be computed" in out
+    assert not any(c[0] == "livesync" for c in app.calls)
+    assert data_json(path, "obsidian-livesync")["syncIgnoreRegEx"] == ""
+    fm, _block, _ = record_of(tool, env, path)
+    assert fm["setup_state"].startswith("stopped at 3-left-out: rule B cannot be computed")

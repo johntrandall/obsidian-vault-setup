@@ -715,9 +715,18 @@ def setup(path, profile, extras, register, roster, lastwritten=None, result=None
         time.sleep(3)
         report.append("Restricted mode: off")
 
+    if lastwritten is not None:
+        # A plugin a cut-off run switched on only to save its settings goes back off before anything else.
+        for plugin_id in lastwritten.temporarily_on():
+            if plugin_id in enabled_plugins(name):
+                cli("plugin:disable", f"id={plugin_id}", vault=name)
+                report.append(f"switched {plugin_id} back off (a cut-off run had switched it on to save its settings)")
+            lastwritten.clear_temporary(plugin_id)
+
     for plugin_id in to_install:
         p = manifest["plugins"][plugin_id]
         reloaded = False
+        installed_now = False
         if p.get("install") == "brat" and plugin_id in installed_plugins(name) and not brat_registered(path, p["repo"]):
             # The id is in the vault but not from BRAT: the community-directory build (or an old copy) is
             # installed where the config wants the GitHub build (John, 2026-10-26: Track Changes must be his
@@ -747,6 +756,7 @@ def setup(path, profile, extras, register, roster, lastwritten=None, result=None
                 handoffs.append(f"{plugin_id}: not installed ({error or 'did not land within 90 s'})")
                 continue
             report.append(f"installed {plugin_id} {installed_plugins(name).get(plugin_id)}")
+            installed_now = True
         author = plugin_info(name, plugin_id).get("author", "?")
         if author == "?":
             # The CLI gave no answer (busy, another vault answered, a transient): unknown is not a mismatch. Leave the
@@ -763,7 +773,7 @@ def setup(path, profile, extras, register, roster, lastwritten=None, result=None
         wanted_on = plugin_id in to_enable
         was_on = plugin_id in enabled_plugins(name)
         if wanted_on and lastwritten is not None:
-            wanted_on = lastwritten.may_enable(plugin_id, was_on)   # off by hand after the tool switched it on: stays off
+            wanted_on = lastwritten.may_enable(plugin_id, was_on, installed_now)   # off by hand: stays off
         settings = p.get("settings")
         if settings and lastwritten is not None:
             settings = lastwritten.plan("plugin", plugin_id, settings)
@@ -772,6 +782,8 @@ def setup(path, profile, extras, register, roster, lastwritten=None, result=None
             if not was_on:
                 if wanted_on and lastwritten is not None:
                     lastwritten.announce_enable(plugin_id)   # it stays on: the switch is announced first
+                elif lastwritten is not None:
+                    lastwritten.announce_temporary(plugin_id)   # on only for the save: a cut-off run's next run undoes it
                 cli("plugin:enable", f"id={plugin_id}", vault=name)
                 time.sleep(2)
             saved = apply_settings(name, plugin_id, settings, p.get("settings_save"))
@@ -783,6 +795,8 @@ def setup(path, profile, extras, register, roster, lastwritten=None, result=None
                 handoffs.append(f"settings {plugin_id}: saved, but its data.json does not read back the values")
             if not was_on and not wanted_on:
                 cli("plugin:disable", f"id={plugin_id}", vault=name)
+                if lastwritten is not None:
+                    lastwritten.clear_temporary(plugin_id)
         if wanted_on and plugin_id not in enabled_plugins(name):
             if lastwritten is not None:
                 lastwritten.announce_enable(plugin_id)
@@ -1327,10 +1341,23 @@ class LastWritten:
         except (OSError, ValueError):
             return False
 
-    def may_enable(self, plugin_id, is_on):
-        """A plugin of the profile is a managed setting too (the lead designer's decision, round 2, 2026-12-10): one
-        the tool switched on that a person later switched off stays off, reported once as set by hand. One that is
-        on is adopted; one that was never switched on by the tool is switched on. Returns whether to switch it on."""
+    def temporarily_on(self):
+        return [k.split(":", 1)[1] for k in list(self.pending) if k.startswith("temporarily_on:")]
+
+    def announce_temporary(self, plugin_id):
+        self.pending[f"temporarily_on:{plugin_id}"] = True
+        self.persist()
+
+    def clear_temporary(self, plugin_id):
+        if self.pending.pop(f"temporarily_on:{plugin_id}", None) is not None:
+            self.persist()
+
+    def may_enable(self, plugin_id, is_on, installed_now=False):
+        """A plugin of the profile is a managed setting too (the lead designer's decisions, rounds 2 and 3,
+        2026-12-10). On: adopted. Off, and the tool had switched it on: a person switched it off, so it stays off,
+        reported once. Off, and the tool has no memory of it (a first run, a lost record, no records folder): the
+        state was set by hand and is kept, unless this run installed the plugin or --adopt-defaults is given.
+        Returns whether to switch it on."""
         k = f"enabled:{plugin_id}"
         if k in self.pending:
             if self.pending.pop(k) is True and is_on:
@@ -1342,12 +1369,12 @@ class LastWritten:
                 self.events.append(("adopted", k, True))
             self.kept.pop(k, None)
             return True
-        if self.last.get(k) is True:
-            if self.kept.get(k) is not False:
-                self.kept[k] = False
-                self.events.append(("kept: set by hand", k, False))
-            return False
-        return True
+        if self.adopt or installed_now:
+            return True
+        if self.kept.get(k) is not False:
+            self.kept[k] = False
+            self.events.append(("kept: set by hand", k, False))
+        return False
 
     def announce_enable(self, plugin_id):
         self.pending[f"enabled:{plugin_id}"] = True
@@ -1475,17 +1502,21 @@ def path_entry(rel, is_dir):
     return "^" + _escape(rel.rstrip("/")) + ("\\/" if is_dir else "$")
 
 
-def _in_repository_or_has_ignore_file(vault_path):
-    """True when the folder is in a git repository (a .git here or above) or holds a .gitignore anywhere: then
-    rule B must be computed, and a git that fails or is missing stops the run."""
+def repository_marker(vault_path):
+    """The `.git` entry (a folder, or a file naming one) in the vault's folder or any folder above it, or None.
+    Any such entry makes the vault part of a repository whose ignore files rule B must read."""
     folder = os.path.realpath(vault_path)
     while True:
-        if os.path.exists(os.path.join(folder, ".git")):
-            return True
+        marker = os.path.join(folder, ".git")
+        if os.path.lexists(marker):
+            return marker
         parent = os.path.dirname(folder)
         if parent == folder:
-            break
+            return None
         folder = parent
+
+
+def has_ignore_file(vault_path):
     for dirpath, dirnames, filenames in os.walk(vault_path, followlinks=False):
         dirnames[:] = [d for d in dirnames if d not in WALK_PRUNE]
         if ".gitignore" in filenames:
@@ -1494,26 +1525,54 @@ def _in_repository_or_has_ignore_file(vault_path):
 
 
 def git_ignored(vault_path):
-    """Vault-relative paths git ignores (`dir/` for a whole folder), from git itself, so every .gitignore line is
-    read as git reads it. A folder that is not a repository is read with a throwaway git folder outside it.
-    Returns (paths, error or None)."""
+    """Vault-relative paths git ignores (`dir/` for a whole folder), from git itself, so every ignore file is read as
+    git reads it: the vault's .gitignore files, a parent repository's, .git/info/exclude, and the global one.
+
+    Fails closed (round 3, the lead designer's rule after the verifier's round 2): when a `.git` entry exists in the
+    vault's folder or above it, the vault is in a repository, and any non-zero answer from git (a bad config, an
+    unknown extension, a bad HEAD, a .git file pointing nowhere, git's refusal of a folder it calls of dubious
+    ownership, a missing git) stops the run before any list is written. A vault the repository ignores as a whole
+    stops too. Only a folder with no `.git` anywhere above it is read with a throwaway git folder, and there a git
+    failure stops the run when the folder holds a .gitignore. Raises Stop; returns the paths."""
     import tempfile
     cmd = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", "--", "."]
-    try:
-        inside = subprocess.run(["git", "-C", vault_path, "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
-        if inside.returncode == 0 and inside.stdout.strip() == "true":
+
+    def fail(what, out=None, error=None):
+        detail = error or ((out.stderr or out.stdout).strip() if out is not None else "") or "no answer"
+        return Stop(f"rule B cannot be computed: {what} ({detail.splitlines()[0][:160]}); "
+                    "no left-out list is written without it")
+
+    marker = repository_marker(vault_path)
+    if marker:
+        try:
+            inside = subprocess.run(["git", "-C", vault_path, "rev-parse", "--is-inside-work-tree"],
+                                    capture_output=True, text=True, timeout=60)
+            if inside.returncode or inside.stdout.strip() != "true":
+                raise fail(f"git does not answer for the repository at {short(os.path.dirname(marker))}", inside)
             out = subprocess.run(["git", "-C", vault_path] + cmd, capture_output=True, text=True, timeout=300)
-        else:
+        except (OSError, subprocess.SubprocessError) as e:
+            raise fail("git could not run", error=f"{e.__class__.__name__}: {e}")
+        if out.returncode:
+            raise fail("git could not list what the repository ignores", out)
+    elif has_ignore_file(vault_path):
+        try:
             with tempfile.TemporaryDirectory(prefix="ovs-gitignore-") as tmp:
-                subprocess.run(["git", "init", "-q", tmp], capture_output=True, check=True)
+                init = subprocess.run(["git", "init", "-q", tmp], capture_output=True, text=True, timeout=60)
+                if init.returncode:
+                    raise fail("git could not make a throwaway folder to read the .gitignore files", init)
                 out = subprocess.run(["git", f"--git-dir={tmp}/.git", f"--work-tree={vault_path}", "-C", vault_path] + cmd,
                                      capture_output=True, text=True, timeout=300)
-    except (OSError, subprocess.SubprocessError) as e:
-        return [], f"git could not read the ignore files ({e.__class__.__name__}: {e})"[:200]
-    if out.returncode:
-        return [], (out.stderr.strip() or "git failed")[:200]
+        except (OSError, subprocess.SubprocessError) as e:
+            raise fail("git could not run to read the .gitignore files", error=f"{e.__class__.__name__}: {e}")
+        if out.returncode:
+            raise fail("git could not read the .gitignore files", out)
+    else:
+        return []   # no repository and no ignore file: rule B has nothing to read
     paths = [p for p in out.stdout.split("\0") if p]
-    return [p for p in paths if not p.startswith((".git/", ".obsidian/")) and p not in (".git", ".obsidian")], None
+    if any(p.rstrip("/") in (".", "") for p in paths):
+        raise Stop("git ignores this whole vault (an ignore file of a repository it is in): rule B would leave out "
+                   "everything; stopped for a person to decide")
+    return [p for p in paths if not p.startswith((".git/", ".obsidian/")) and p not in (".git", ".obsidian")]
 
 
 def _ext(name):
@@ -1578,7 +1637,7 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
             refused.append((p, "include cannot be honoured: a pattern of the list covers it"))
     leave_out = {p for p in choices.get("leave_out") or []}
 
-    ignored, git_error = git_ignored(vault_path)
+    ignored = git_ignored(vault_path)
     ignored_dirs = {p.rstrip("/") for p in ignored if p.endswith("/")}
     ignored_files = {p for p in ignored if not p.endswith("/")}
     per_path = []   # (rel, is_dir, why) in walk order
@@ -1588,11 +1647,6 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
         parts = rel.split("/")
         return any("/".join(parts[:i]) in folders for i in range(1, len(parts) + 1))
 
-    if git_error and _in_repository_or_has_ignore_file(vault_path):
-        # Rule B cannot be computed, and a list without it could upload what git keeps private: no list at all
-        # (the lead designer's decision, round 2, 2026-12-10).
-        raise Stop(f"rule B cannot be computed: git could not list what this repository ignores ({git_error}); "
-                   "no left-out list is written without it")
 
     sizes = {}      # folder -> bytes that would sync
     tracked_dirs = []

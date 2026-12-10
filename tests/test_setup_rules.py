@@ -363,3 +363,141 @@ def test_vault_file_over_64_kb_refused(tool, tmp_path):
     with pytest.raises(tool.Stop) as caught:
         tool.read_vault_file(str(tmp_path))
     assert "over 64 KB" in str(caught.value)
+
+
+# ---- round 3: rule B fails closed on every git failure in a repository
+
+def secret_repo(tmp_path):
+    repo(tmp_path)
+    (tmp_path / ".gitignore").write_text("secret-notes.md\n")
+    touch(tmp_path, "secret-notes.md")
+    touch(tmp_path, "notes/a.md")
+    return tmp_path
+
+
+def break_config(path):
+    (path / ".git" / "config").write_text("[core\n bad = \n")
+
+
+def break_extension(path):
+    git(path, "config", "core.repositoryformatversion", "1")
+    git(path, "config", "extensions.nosuchextension", "true")
+
+
+def break_head(path):
+    (path / ".git" / "HEAD").write_text("garbage\n")
+
+
+def break_gitfile(path):
+    import shutil as _shutil
+    _shutil.rmtree(path / ".git")
+    (path / ".git").write_text("gitdir: /nonexistent/nowhere\n")
+
+
+@pytest.mark.parametrize("breakage", [break_config, break_extension, break_head, break_gitfile])
+def test_rule_b_any_git_failure_in_a_repository_stops_with_no_list(tool, tmp_path, breakage):
+    breakage(secret_repo(tmp_path))
+    with pytest.raises(tool.Stop) as caught:
+        tool.compute_left_out(str(tmp_path), RULES)
+    assert "rule B cannot be computed" in str(caught.value)
+
+
+def test_rule_b_gits_dubious_ownership_refusal_stops_with_no_list(tool, tmp_path, monkeypatch):
+    secret_repo(tmp_path)
+    real = subprocess.run
+
+    def refusing(argv, *a, **k):
+        if argv[:1] == ["git"] and "rev-parse" in argv:
+            return subprocess.CompletedProcess(argv, 128, "", "fatal: detected dubious ownership in repository at '/x'")
+        return real(argv, *a, **k)
+
+    monkeypatch.setattr(tool.subprocess, "run", refusing)
+    with pytest.raises(tool.Stop) as caught:
+        tool.compute_left_out(str(tmp_path), RULES)
+    assert "dubious ownership" in str(caught.value)
+
+
+def test_rule_b_a_vault_inside_a_repository_reads_the_parents_ignore_files(tool, tmp_path):
+    repo(tmp_path)
+    (tmp_path / ".gitignore").write_text("secret-notes.md\n")
+    touch(tmp_path, "vault/secret-notes.md")
+    touch(tmp_path, "vault/notes/a.md")
+    r = tool.compute_left_out(str(tmp_path / "vault"), RULES)
+    assert left_out(r, "secret-notes.md")
+    assert not left_out(r, "notes/a.md")
+
+
+def test_rule_b_a_vault_its_parent_repository_ignores_whole_stops(tool, tmp_path):
+    repo(tmp_path)
+    (tmp_path / ".gitignore").write_text("vault/\n")
+    touch(tmp_path, "vault/secret-notes.md")
+    with pytest.raises(tool.Stop) as caught:
+        tool.compute_left_out(str(tmp_path / "vault"), RULES)
+    assert "ignores this whole vault" in str(caught.value)
+
+
+def test_rule_b_a_vault_inside_a_broken_parent_repository_stops(tool, tmp_path):
+    repo(tmp_path)
+    (tmp_path / ".gitignore").write_text("secret-notes.md\n")
+    touch(tmp_path, "vault/secret-notes.md")
+    break_head(tmp_path)
+    with pytest.raises(tool.Stop):
+        tool.compute_left_out(str(tmp_path / "vault"), RULES)
+
+
+def test_rule_b_a_gitignore_outside_any_repository_with_no_git_stops(tool, tmp_path, monkeypatch):
+    (tmp_path / ".gitignore").write_text("private/\n")
+    touch(tmp_path, "private/keys.md")
+    monkeypatch.setenv("PATH", str(tmp_path / "no-git-here"))
+    with pytest.raises(tool.Stop) as caught:
+        tool.compute_left_out(str(tmp_path), RULES)
+    assert "rule B cannot be computed" in str(caught.value)
+
+
+def test_rule_f_a_leave_out_folder_is_left_out_whole(tool, tmp_path):
+    touch(tmp_path, "planner/2026/a.md")
+    touch(tmp_path, "notes/a.md")
+    choices = {"extra": [], "code": None, "include": [], "leave_out": ["planner"]}
+    r = tool.compute_left_out(str(tmp_path), RULES, choices)
+    assert left_out(r, "planner/2026/a.md")
+    assert r["reasons"]["^planner\\/"].startswith("F:")
+    assert not left_out(r, "notes/a.md")
+
+
+def test_the_vault_file_is_never_written_over_a_change_made_while_it_was_read(tool, tmp_path):
+    write_file(tmp_path, "version: 1\n")
+    _choices, raw = tool.read_vault_file(str(tmp_path))
+    write_file(tmp_path, "version: 1\nleave_out: [x]\n")   # someone edits it meanwhile
+    with pytest.raises(tool.Stop) as caught:
+        tool.write_vault_file(str(tmp_path), raw, {"extra": ["^backups/"]})
+    assert "changed while setup was reading it" in str(caught.value)
+    assert "leave_out" in (tmp_path / ".vault-sync.yaml").read_text()
+
+
+def _fail_ignore_query(tool, monkeypatch):
+    """git answers rev-parse and init, then fails the ignore query itself (exit 128)."""
+    real = subprocess.run
+
+    def failing(argv, *a, **k):
+        if argv[:1] == ["git"] and "ls-files" in argv:
+            return subprocess.CompletedProcess(argv, 128, "", "fatal: index file corrupt")
+        return real(argv, *a, **k)
+
+    monkeypatch.setattr(tool.subprocess, "run", failing)
+
+
+def test_rule_b_the_ignore_query_failing_in_a_repository_stops(tool, tmp_path, monkeypatch):
+    secret_repo(tmp_path)
+    _fail_ignore_query(tool, monkeypatch)
+    with pytest.raises(tool.Stop) as caught:
+        tool.compute_left_out(str(tmp_path), RULES)
+    assert "could not list what the repository ignores" in str(caught.value)
+
+
+def test_rule_b_the_ignore_query_failing_outside_a_repository_stops(tool, tmp_path, monkeypatch):
+    (tmp_path / ".gitignore").write_text("private/\n")
+    touch(tmp_path, "private/keys.md")
+    _fail_ignore_query(tool, monkeypatch)
+    with pytest.raises(tool.Stop) as caught:
+        tool.compute_left_out(str(tmp_path), RULES)
+    assert "could not read the .gitignore files" in str(caught.value)
