@@ -16,7 +16,8 @@ plugin write their own files.
 
 | Who | How | What happens |
 |---|---|---|
-| You, in Finder | **Open in Obsidian** button in the Finder toolbar | Opens the vault at the window's git repo root (or the folder). If it is not a vault yet, creates it: roster installed, nothing switched on. Starts Obsidian if needed. |
+| You, in Finder | **Open in Obsidian** button in the Finder toolbar | Runs `setup --no-sync` on the window's git repo root (or the folder) and opens it: makes it a vault if it is not one, brings it to the defaults, writes its left-out lists. Starts Obsidian if needed. |
+| Anyone | `obsidian-vault-setup setup <folder> --no-sync` | **The one way to make or repair a vault** (see [Setup](#setup)): register, defaults (never over a value set by hand), left-out lists, record. Idempotent: a second run changes nothing and says so. |
 | You, keyboard | A hotkey, e.g. Hammerspoon (see [Hotkey](#hotkey)) | Same, for the selected folder or the front window. |
 | You or an agent | `obsidian-open-vault [<folder>]` | Same, from a terminal. |
 | You, clicking a link | `obsidian-vault-setup://open?path=<url-encoded absolute path>` | Same, from anything that can open a URL: a terminal status line, a launcher, a note. The Finder button app is the handler. `obsidian-vault-setup url <folder>` prints the link. Paths outside your home folder are refused. |
@@ -27,6 +28,18 @@ plugin write their own files.
 | Agent | `obsidian-vault-setup forget <folder>` | Unregister a closed vault (files untouched). |
 
 Log for the Finder button and hotkey: `~/Library/Logs/obsidian-vault-setup.log`.
+
+## Setup
+
+`obsidian-vault-setup setup <folder> --no-sync` is loop 1 of obsidian-vault-lifecycle's design D2 (`~/dev/obsidian-vault-lifecycle/dev-docs/design/05-three-loops.md`, sections 2 and 3), without the push to LiveSync, which a later version adds. Agents, the terminal and the Finder button run the same command. It holds the vault's lock (one writer per vault) and runs:
+
+1. **Vault.** Registers the folder with Obsidian when it is not a vault yet. A registered vault whose window is closed or not in front stops the run unless `--open` is given (setup leaves windows as it finds them).
+2. **Defaults.** `apply`'s work for the profile (`watchbill-system` for a watchbill home, else `core-only`, or `--profile`), with the whole roster installed, under the **last-written rule**: each managed setting is read from its file (a plugin's `data.json`, a core plugin's `<id>.json`), the value about to be written is recorded, written, and read back. A value equal to what the tool last wrote, or absent, gets the default; a value equal to the default is adopted; anything else was set by hand and is kept, and reported once. `--adopt-defaults` writes the defaults over everything. A snippet is switched on only when this run wrote it.
+3. **Left-out lists.** Computes what the vault leaves out of LiveSync from the rules under `sync_filter:` in the config (A the default list, B every path git ignores, C large files, D by type, E never left out by size or type, F the vault's own `.vault-sync.yaml`, G undecided: left out and listed with size and rule), and the settings omit list. Entries are only ever added: an entry leaves the list only when the config retires it or when John's include is confirmed on the record. Written through LiveSync's own settings call when LiveSync is loaded and its version is one setup has driven; otherwise recorded for the join.
+4. **Sync.** Not built in this version: without `--no-sync` the command says so and exits 2 after stage 3.
+5. **Record.** What was done, into the vault's record in obsidian-vault-lifecycle's home (`$OBSIDIAN_VAULT_SETUP_RECORDS`, else `$VAULT_LIFECYCLE_HOME/vaults`, else `~/dev/obsidian-vault-lifecycle/vaults`), committed with plain git when that folder is a repository. With no records folder it prints what it would have recorded.
+
+The vault's own file, `.vault-sync.yaml` beside `.gitignore`, holds John's choices only (`version: 1`, `extra`, `code`, `include`, `leave_out`). It is read as untrusted: a symbolic link, a file that does not parse, an unknown key or a missing version stops the vault (exit 2, the reason on the record); an `include` counts only when the record holds John's confirmed decision. Exit codes: 0 done, 1 done with hand-offs, 2 stopped.
 
 ## Configuration
 

@@ -527,3 +527,10 @@ def test_every_entry_is_a_valid_javascript_regular_expression(tool, env, app, ca
     script = "const e=JSON.parse(process.argv[1]); for (const p of e) { new RegExp(p); new RegExp(p, 'u'); } console.log('ok')"
     out = subprocess.run([node, "-e", script, json.dumps(entries)], capture_output=True, text=True)
     assert out.stdout.strip() == "ok", out.stderr
+
+
+def test_the_finder_button_and_its_link_run_setup_no_sync():
+    from setup_harness import ROOT
+    script = (ROOT / "finder" / "open-in-obsidian.applescript").read_text()
+    assert "obsidian-vault-setup setup --no-sync --git-root --open --launch --notify" in script
+    assert "obsidian-vault-setup open " not in script

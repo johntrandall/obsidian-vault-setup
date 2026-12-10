@@ -1948,7 +1948,9 @@ def run_setup(path, args):
 def cmd_setup(args):
     code = run_setup(args.folder, args)
     if args.notify:
-        notify(f"Set up vault {os.path.basename(os.path.realpath(args.folder))}"
+        folder = os.path.realpath(os.path.expanduser(args.folder))
+        folder = git_root(folder) if args.git_root else folder
+        notify(f"Set up vault {os.path.basename(folder)}"
                + ("" if code == 0 else " (see the log)"))
     return code
 
