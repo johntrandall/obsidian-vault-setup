@@ -1705,7 +1705,7 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
     images = set(rules.get("image_extensions") or [])
     media = set(rules.get("media_extensions") or [])
     photos = set(und.get("photo_extensions") or [])
-    never = [re.compile(p) for p in rules.get("never") or []]
+    never = [python_pattern(p) for p in rules.get("never") or []]
 
     reasons = {}
     entries = []
@@ -1727,10 +1727,13 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
         add(p, "D: by type")
     for p in choices.get("extra") or []:
         add(p, "F: the vault's own file (extra)")
-    patterns = [re.compile(e) for e in list(entries)]
+    patterns = [python_pattern(e) for e in list(entries)]
 
     def by_pattern(rel, is_dir):
-        s = rel.rstrip("/") + ("/" if is_dir else "")
+        """Only to prune the other rules' walk, never to decide that a path is covered (rule B writes its own entries
+        whatever matches, and the finished list is checked by JavaScript). A folder counts as matched only when a
+        path beneath it matches, as LiveSync tests file paths."""
+        s = rel.rstrip("/") + ("/~" if is_dir else "")
         return any(p.search(s) for p in patterns)
 
     confirmed = {p.strip("/") for p in confirmed_includes}
@@ -1869,11 +1872,151 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
     for rel, is_dir, why in per_path:
         for form in name_forms(rel):
             add(link_entry(form) if is_dir == "link" else path_entry(form, is_dir), why)
+    # Rule B's own entries, unconditional (round 6: a pattern Python matched made the walk above skip a path that
+    # LiveSync's JavaScript does not match). Every path git's allow-list does not hold gets its entry here, whatever
+    # else covers it; duplicate cover is harmless. must_cover lists the file paths the finished list must match.
+    must_cover = []
+    if allowed is not None:
+        for rel, kind in rule_b_paths(vault_path, listed_path, includes):
+            why = {"link": "B: a symbolic link git does not list", "dir": "B: git does not list it as tracked or not ignored",
+                   "file": "B: git does not list it as tracked or not ignored"}[kind]
+            for form in name_forms(rel):
+                add(link_entry(form) if kind == "link" else path_entry(form, kind == "dir"), why)
+            must_cover += covered_files(vault_path, rel, kind)
     for item in sorted(undecided, key=lambda u: u["path"]):
         for form in name_forms(item["path"].rstrip("/")):
             add(path_entry(form, item["path"].endswith("/")), item["rule"])
     return {"entries": entries, "reasons": reasons, "undecided": sorted(undecided, key=lambda u: u["path"]),
-            "refused": refused, "includes": sorted(includes)}
+            "refused": refused, "includes": sorted(includes), "must_cover": must_cover}
+
+
+def python_pattern(pattern):
+    """A pattern for Python's own uses (pruning a walk, rule E's protection), never for deciding that a path is
+    covered: case-insensitive like LiveSync's (flag i), with every unescaped `$` outside a character class read as
+    the very end (\\Z), since Python's `$` also matches before a final line feed and JavaScript's does not."""
+    import re
+    out, i, in_class = [], 0, False
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            out.append(pattern[i:i + 2])
+            i += 2
+            continue
+        if in_class:
+            in_class = c != "]"
+        elif c == "[":
+            in_class = True
+        elif c == "$":
+            out.append("\\Z")
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return re.compile("".join(out), re.IGNORECASE)
+
+
+def rule_b_paths(vault_path, listed_path, includes=()):
+    """Rule B's own walk (round 6): every path on disk git's allow-list does not hold, as (rel, kind), kind file,
+    dir (nothing beneath it is listed) or link. Prunes nothing for any other rule's sake; skips only `.git`, the
+    `.obsidian` folder at the top (the settings omit list's), never follows a link, and leaves John's confirmed
+    includes alone."""
+    found = []
+    includes = set(includes)
+
+    def included(rel):
+        return any(rel == p or rel.startswith(p + "/") for p in includes)
+
+    for dirpath, dirnames, filenames in os.walk(vault_path, followlinks=False):
+        rel_dir = os.path.relpath(dirpath, vault_path)
+        rel_dir = "" if rel_dir == "." else rel_dir
+        keep = []
+        for d in sorted(dirnames):
+            rel = f"{rel_dir}/{d}" if rel_dir else d
+            full = os.path.join(dirpath, d)
+            if (not rel_dir and d in WALK_PRUNE) or d == ".git" or included(rel):
+                continue
+            if os.path.islink(full):
+                if not listed_path(rel):
+                    found.append((rel, "link"))
+                continue
+            if not listed_path(rel, folder=True):
+                if _has_files(full):
+                    found.append((rel, "dir"))
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        for name in sorted(filenames):
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if name == ".git" or included(rel):
+                continue
+            if not listed_path(rel):
+                found.append((rel, "link" if os.path.islink(os.path.join(dirpath, name)) else "file"))
+    return found
+
+
+def covered_files(vault_path, rel, kind, limit=200):
+    """The file paths LiveSync would test for one of rule B's paths: the file itself; for a folder, every file and
+    link beneath it; for a link, its name and, when it leads to a folder, the names one level beneath it."""
+    full = os.path.join(vault_path, rel)
+    if kind == "file":
+        return [rel]
+    if kind == "link":
+        out = [rel]
+        if os.path.isdir(full):
+            try:
+                out += [f"{rel}/{n}" for n in sorted(os.listdir(full))[:limit]]
+            except OSError:
+                pass
+        return out
+    out = []
+    for dirpath, dirnames, filenames in os.walk(full, followlinks=False):
+        sub = os.path.relpath(dirpath, vault_path)
+        out += [f"{sub}/{n}" for n in filenames]
+        out += [f"{sub}/{d}" for d in dirnames if os.path.islink(os.path.join(dirpath, d))]
+    return out
+
+
+LIVESYNC_CHECK_JS = r"""
+let data = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', chunk => { data += chunk; });
+process.stdin.on('end', () => {
+  const { patterns, paths } = JSON.parse(data);
+  const compiled = [];
+  for (const p of patterns) {
+    try { compiled.push(new RegExp(p, 'i')); }
+    catch (e) { process.stdout.write(JSON.stringify({ error: 'pattern ' + JSON.stringify(p) + ': ' + e.message })); return; }
+  }
+  const missed = paths.filter(path => !compiled.some(r => r.test(path)));
+  process.stdout.write(JSON.stringify({ missed }));
+});
+"""
+
+
+def livesync_gaps(joined, paths):
+    """The final check (round 6): the paths of `paths` that the finished list does not match, tested the way LiveSync
+    tests them: the list split on its separator, each pattern a JavaScript RegExp with flag i, against each file path,
+    by node. Patterns and paths go in as JSON on stdin, never through a shell. No node: Stop; Python's engine is never
+    the fallback."""
+    if not paths:
+        return []
+    node = shutil.which("node")
+    if not node:
+        raise Stop("node is not installed: the finished left-out list cannot be checked the way LiveSync reads it, so "
+                   "nothing is written")
+    patterns = [p for p in joined.split(LIVESYNC_SEPARATOR) if p]
+    payload = json.dumps({"patterns": patterns, "paths": paths}, ensure_ascii=True)
+    try:
+        out = subprocess.run([node, "-e", LIVESYNC_CHECK_JS], input=payload, capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Stop(f"node could not check the finished list ({e.__class__.__name__}): nothing is written")
+    try:
+        answer = json.loads(out.stdout)
+    except ValueError:
+        raise Stop(f"node gave no answer on the finished list (exit {out.returncode}: {out.stderr.strip()[:160]}): nothing is written")
+    if answer.get("error"):
+        raise Stop(f"LiveSync could not read the finished list ({answer['error'][:200]}): nothing is written")
+    return answer.get("missed") or []
 
 
 def _has_files(folder):
@@ -2154,6 +2297,13 @@ def run_setup(path, args):
             previous = list(dict.fromkeys(ours + in_plugin))
             final, _kept, added, dropped = merge_left_out(previous, False, computed["entries"],
                                                           rules.get("retired"), computed["includes"])
+            # The final check (round 6): every path git keeps out must be matched by the finished list the way
+            # LiveSync's JavaScript matches it, before the list is written anywhere (LiveSync or the record).
+            gaps = livesync_gaps(LIVESYNC_SEPARATOR.join(final), computed["must_cover"])
+            if gaps:
+                shown = ", ".join(json.dumps(g) for g in gaps[:5]) + (f" and {len(gaps) - 5} more" if len(gaps) > 5 else "")
+                return stop("3-left-out", f"the finished list would not keep out {len(gaps)} path(s) git keeps out, as "
+                                          f"LiveSync reads it: {shown}; nothing is written")
             from_plugin = [e for e in in_plugin if e in final and e not in ours and e not in computed["entries"]]
             kept = list(dict.fromkeys(list(rec.fm.get("filter_kept") or []) + from_plugin))
             settings_current = ", ".join(dict.fromkeys(

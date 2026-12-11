@@ -258,3 +258,13 @@ def test_a_git_ignored_file_in_obsidians_trash_is_left_out(tool, vault):
     touch(vault, ".trash/old-secret.md")
     r = tool.compute_left_out(str(vault), RULES)
     assert left_out(r, ".trash/old-secret.md")
+
+
+def test_rule_b_writes_its_own_entry_even_where_another_rule_covers_the_path(tool, vault):
+    """Round 6, by construction: src/ is on the default list (rule A), and git ignores it; rule B still writes its
+    own entry, so its cover never depends on another rule's pattern being read the same way by both engines."""
+    (vault / ".gitignore").write_text("src/\n")
+    touch(vault, "src/secret.py")
+    r = tool.compute_left_out(str(vault), RULES)
+    assert r["reasons"].get(tool.path_entry("src", True), "").startswith("B:")
+    assert "src/secret.py" in r["must_cover"]

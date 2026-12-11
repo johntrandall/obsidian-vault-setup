@@ -745,3 +745,118 @@ def test_a_broken_repository_stops_the_run_with_no_list_written(tool, env, app, 
     assert data_json(path, "obsidian-livesync")["syncIgnoreRegEx"] == ""
     fm, _block, _ = record_of(tool, env, path)
     assert fm["setup_state"].startswith("stopped at 3-left-out: rule B cannot be computed")
+
+
+# ---- round 6: rule B's entries are unconditional, and the finished list is checked by JavaScript
+
+def js_misses(joined, paths):
+    """The paths the list does not match, tested by node the way LiveSync tests them (flag i)."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("skipped: node is not installed, so LiveSync's matching cannot be run")
+    script = ("const {patterns,paths}=JSON.parse(require('fs').readFileSync(0,'utf8'));"
+              "const r=patterns.map(p=>new RegExp(p,'i'));"
+              "process.stdout.write(JSON.stringify(paths.filter(x=>!r.some(q=>q.test(x)))))")
+    out = subprocess.run([node, "-e", script], input=json.dumps({"patterns": [p for p in joined.split("|[]|") if p],
+                                                                 "paths": paths}), capture_output=True, text=True)
+    return json.loads(out.stdout)
+
+
+def repo_livesync_vault(tool, env, app):
+    path = livesync_vault(tool, env, app)
+    git(path, "init", "-q")
+    return path
+
+
+def test_round6_case_1_an_extra_pattern_that_matches_the_folder_but_no_file(tool, env, app, capsys):
+    """The verifier's case 1: .gitignore has private/, the vault's file has extra (^|/)private/$. Python matched
+    "private/" and skipped rule B; LiveSync tests file paths and never matches."""
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".gitignore"), "w").write("private/\n")
+    open(os.path.join(path, ".vault-sync.yaml"), "w").write("version: 1\nextra: ['(^|/)private/$']\n")
+    os.makedirs(os.path.join(path, "private"))
+    open(os.path.join(path, "private", "secret.md"), "w").write("s")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
+    assert js_misses(joined, ["private/secret.md"]) == []
+
+
+def test_round6_case_2_a_name_ending_in_a_line_feed(tool, env, app, capsys):
+    """The verifier's case 2: `*.log?` ignored and a file named dump.log<LF>. Python's `$` matched before the final
+    line feed, so rule D's pattern seemed to cover it; JavaScript's `$` does not."""
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".gitignore"), "w").write("*.log?\n")
+    open(os.path.join(path, "dump.log\n"), "w").write("s")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
+    assert js_misses(joined, ["dump.log\n"]) == []
+
+
+def test_round6_a_pattern_the_two_engines_read_differently(tool, env, app, capsys):
+    r"""`\A` is the start of the text to Python and a literal A to JavaScript: an extra `\Aprivate/` made Python prune
+    the folder while LiveSync never matches it."""
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".gitignore"), "w").write("private/\n")
+    open(os.path.join(path, ".vault-sync.yaml"), "w").write("version: 1\nextra: ['\\Aprivate/']\n")
+    os.makedirs(os.path.join(path, "private"))
+    open(os.path.join(path, "private", "secret.md"), "w").write("s")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    assert js_misses(data_json(path, "obsidian-livesync")["syncIgnoreRegEx"], ["private/secret.md"]) == []
+
+
+def test_round6_the_final_check_stops_a_list_that_misses_a_path(tool, env, app, capsys, monkeypatch):
+    """Rule B made to skip a path on purpose: the final check finds it and nothing is written."""
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".gitignore"), "w").write("secret.md\n")
+    open(os.path.join(path, "secret.md"), "w").write("s")
+    real = tool.compute_left_out
+
+    def skipping(*a, **k):
+        result = real(*a, **k)
+        result["entries"] = [e for e in result["entries"] if "secret" not in e]
+        return result
+
+    monkeypatch.setattr(tool, "compute_left_out", skipping)
+    code, out = run(tool, path, capsys)
+    assert code == 2 and "would not keep out 1 path(s)" in out and '"secret.md"' in out
+    assert not any(c[0] == "livesync" for c in app.calls)
+    fm, block, _ = record_of(tool, env, path)
+    assert "secret.md" in fm["setup_state"] and "filter_written" not in block
+
+
+def test_round6_no_node_stops_and_never_falls_back_to_python(tool, env, app, capsys, monkeypatch):
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".gitignore"), "w").write("secret.md\n")
+    open(os.path.join(path, "secret.md"), "w").write("s")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    assert shutil.which("node") is None
+    code, out = run(tool, path, capsys)
+    assert code == 2 and "node is not installed" in out
+    assert not any(c[0] == "livesync" for c in app.calls)
+
+
+def test_round6_the_check_reads_patterns_with_flag_i_and_whole_file_paths(tool):
+    if not shutil.which("node"):
+        pytest.skip("skipped: node is not installed")
+    assert tool.livesync_gaps("^Private\\/", ["private/x.md"]) == []
+    assert tool.livesync_gaps("^private\\/$", ["private/x.md"]) == ["private/x.md"]
+
+
+def test_round6_pythons_own_matches_read_dollar_as_the_very_end(tool):
+    assert tool.python_pattern(r"\.log$").search("dump.log\n") is None
+    assert tool.python_pattern(r"\.log$").search("dump.LOG")
+    assert tool.python_pattern(r"[$]x").search("$x")            # a $ inside a class is a character
+
+
+def test_round6_a_pattern_on_a_folder_alone_does_not_hide_it_from_the_other_rules(tool, env):
+    """extra `^exports/$` matches the folder but no file in it, so the folder is still judged by rule G."""
+    path = vault(env)
+    for i in range(12):
+        with open(os.path.join(path, "notes", f"e{i}.txt"), "wb") as f:
+            f.truncate(10 * 1024 * 1024)
+    choices = {"extra": ["^notes/$"], "code": None, "include": [], "leave_out": []}
+    r = tool.compute_left_out(path, MANIFEST["sync_filter"], choices)
+    assert any(u["path"] == "notes/" for u in r["undecided"])
