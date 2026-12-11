@@ -98,7 +98,7 @@ def test_brat_plugins_present_from_config_or_brat_list(tool, tmp_path, monkeypat
 
 
 def test_version_is_0_1_16(tool):
-    assert tool.__version__ == "0.1.16"
+    assert tool.__version__ == "0.1.17"
 
 
 def test_register_vault_releases_the_banner_on_success_and_failure(tool, tmp_path, monkeypatch):
