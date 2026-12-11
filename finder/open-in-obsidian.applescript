@@ -1,6 +1,8 @@
 -- "Open in Obsidian" — Finder toolbar button and URL handler (source of ~/Applications/Open in Obsidian.app).
--- Opens the Obsidian vault at a folder's git repository root (or the folder itself), creating the vault
--- first if it is not one yet: whole plugin roster installed, profile core-only (nothing switched on).
+-- Sets up and opens the Obsidian vault at a folder's git repository root (or the folder itself), with the one
+-- command agents and the terminal run: `obsidian-vault-setup setup --no-sync` (obsidian-vault-lifecycle D2 loop 1,
+-- without the push): registers the folder when it is not a vault yet, brings the plugins, settings and snippets to
+-- the defaults without writing over a value set by hand, writes the left-out lists, and opens the window.
 -- Two entry points:
 --   on run            Finder toolbar click: the selected folder, else the front window's folder.
 --   on open location  obsidian-vault-setup://open?path=<url-encoded absolute path>  (a clickable link,
@@ -10,7 +12,7 @@
 
 on openFolder(targetPath)
 	set cmd to "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; " & ¬
-		"obsidian-vault-setup open --launch --notify " & quoted form of targetPath & ¬
+		"obsidian-vault-setup setup --no-sync --git-root --open --launch --notify " & quoted form of targetPath & ¬
 		" >> \"$HOME/Library/Logs/obsidian-vault-setup.log\" 2>&1 &"
 	do shell script cmd
 end openFolder

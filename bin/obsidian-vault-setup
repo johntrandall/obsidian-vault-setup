@@ -10,6 +10,8 @@ Commands:
   open  [<folder>] [--profile p] [--launch] [--notify]   open the vault at the folder's git root, or create it
   new   [<folder>] [--profile p] [--extra id ...]        make a vault: install the whole roster, enable the profile's set
   apply <vault> --profile p [--roster] [--register]      bring an existing vault to a profile (idempotent)
+  setup <folder> --no-sync [--adopt-defaults] [--open]   make any folder a proper vault: register, defaults (never over a
+                                                         value set by hand), left-out lists, record (loop 1, no push)
   plan  <vault> --profile p                              dry run
   scan                                                   read-only: every registered vault's plugins + pre-flight findings
   forget <folder>                                        unregister a closed vault (files untouched)
@@ -470,7 +472,7 @@ def snippet_code(name, css):
             " return 'OK '+JSON.stringify({written:!had})})()" % (json.dumps(name), json.dumps(css)))
 
 
-def apply_snippet(vault, entry):
+def apply_snippet(vault, entry, enable_existing=True):
     """Install one snippet (see snippet_code) and, when the entry wants it, switch it on with `snippet:enable`.
     Returns a line starting with 'OK' on success."""
     source = snippet_source(entry)
@@ -482,12 +484,12 @@ def apply_snippet(vault, entry):
     result = cli_eval(snippet_code(entry["name"], css), vault)
     if not result.startswith("OK"):
         return result or "no reply from eval"
-    if entry["enabled"]:
+    if entry["enabled"] and (enable_existing or '"written":true' in result):
         time.sleep(1)
         out = cli("snippet:enable", f"name={entry['name']}", vault=vault)
         if "rror" in out or "not found" in out.lower():
             return f"written but not enabled: {out}"
-    return result + (" enabled" if entry["enabled"] else " (left off)")
+    return result + (" enabled" if entry["enabled"] and (enable_existing or '"written":true' in result) else " (left off)")
 
 
 def excluded_files_for(manifest, profile):
@@ -671,7 +673,11 @@ def brat_install(vault, repo, plugin_id=None, reinstall=False):
     return None
 
 
-def setup(path, profile, extras, register, roster):
+def setup(path, profile, extras, register, roster, lastwritten=None, result=None):
+    """Bring a vault to a profile (`new`, `open`, `apply`). With `lastwritten` (the `setup` verb) each managed
+    setting goes through the last-written rule (never over a value set by hand), a snippet is switched on only when
+    this run wrote it, and only real changes are reported; with `result` the report and hand-offs are returned in it
+    instead of printed. Without them (`new`, `open`, `apply`) the behaviour is that of 0.1.16."""
     manifest = load_manifest()
     to_enable = plugins_to_enable(manifest, profile, extras)
     banned = manifest.get("banned", {})
@@ -709,9 +715,18 @@ def setup(path, profile, extras, register, roster):
         time.sleep(3)
         report.append("Restricted mode: off")
 
+    if lastwritten is not None:
+        # A plugin a cut-off run switched on only to save its settings goes back off before anything else.
+        for plugin_id in lastwritten.temporarily_on():
+            if plugin_id in enabled_plugins(name):
+                cli("plugin:disable", f"id={plugin_id}", vault=name)
+                report.append(f"switched {plugin_id} back off (a cut-off run had switched it on to save its settings)")
+            lastwritten.clear_temporary(plugin_id)
+
     for plugin_id in to_install:
         p = manifest["plugins"][plugin_id]
         reloaded = False
+        installed_now = False
         if p.get("install") == "brat" and plugin_id in installed_plugins(name) and not brat_registered(path, p["repo"]):
             # The id is in the vault but not from BRAT: the community-directory build (or an old copy) is
             # installed where the config wants the GitHub build (John, 2026-10-26: Track Changes must be his
@@ -741,6 +756,7 @@ def setup(path, profile, extras, register, roster):
                 handoffs.append(f"{plugin_id}: not installed ({error or 'did not land within 90 s'})")
                 continue
             report.append(f"installed {plugin_id} {installed_plugins(name).get(plugin_id)}")
+            installed_now = True
         author = plugin_info(name, plugin_id).get("author", "?")
         if author == "?":
             # The CLI gave no answer (busy, another vault answered, a transient): unknown is not a mismatch. Leave the
@@ -756,32 +772,71 @@ def setup(path, profile, extras, register, roster):
             continue
         wanted_on = plugin_id in to_enable
         was_on = plugin_id in enabled_plugins(name)
-        if p.get("settings"):
+        if wanted_on and lastwritten is not None:
+            wanted_on = lastwritten.may_enable(plugin_id, was_on, installed_now)   # off by hand: stays off
+        settings = p.get("settings")
+        if settings and lastwritten is not None:
+            settings = lastwritten.plan("plugin", plugin_id, settings)
+        if settings:
             # The plugin saves its own settings, so it must be loaded: switch on, save, then restore.
             if not was_on:
+                if wanted_on and lastwritten is not None:
+                    lastwritten.announce_enable(plugin_id)   # it stays on: the switch is announced first
+                elif lastwritten is not None:
+                    lastwritten.announce_temporary(plugin_id)   # on only for the save: a cut-off run's next run undoes it
                 cli("plugin:enable", f"id={plugin_id}", vault=name)
                 time.sleep(2)
-            result = apply_settings(name, plugin_id, p["settings"], p.get("settings_save"))
-            (report if result.startswith("OK") else handoffs).append(f"settings {plugin_id}: {result}")
+            saved = apply_settings(name, plugin_id, settings, p.get("settings_save"))
+            if lastwritten is None:
+                (report if saved.startswith("OK") else handoffs).append(f"settings {plugin_id}: {saved}")
+            elif not saved.startswith("OK"):
+                handoffs.append(f"settings {plugin_id}: {saved}")
+            elif lastwritten.confirm("plugin", plugin_id, settings):
+                handoffs.append(f"settings {plugin_id}: saved, but its data.json does not read back the values")
             if not was_on and not wanted_on:
                 cli("plugin:disable", f"id={plugin_id}", vault=name)
+                if lastwritten is not None:
+                    lastwritten.clear_temporary(plugin_id)
         if wanted_on and plugin_id not in enabled_plugins(name):
+            if lastwritten is not None:
+                lastwritten.announce_enable(plugin_id)
             cli("plugin:enable", f"id={plugin_id}", vault=name)
-            report.append(f"enabled {plugin_id}")
+            if lastwritten is None:
+                report.append(f"enabled {plugin_id}")
+            elif lastwritten.confirm_enabled(plugin_id):
+                report.append(f"enabled {plugin_id}")
+            else:
+                handoffs.append(f"{plugin_id}: switched on, but community-plugins.json does not list it")
+        elif wanted_on and not was_on and lastwritten is not None:
+            lastwritten.confirm_enabled(plugin_id)   # switched on above for its settings, and left on
     # Core-plugin settings (every vault, plus the profile's own): Obsidian writes `.obsidian/<id>.json` itself.
     for plugin_id, settings in core_settings_for(manifest, profile).items():
-        result = apply_core_settings(name, plugin_id, settings)
-        (report if result.startswith("OK") else handoffs).append(f"core settings {plugin_id}: {result}")
+        if lastwritten is not None:
+            settings = lastwritten.plan("core", plugin_id, settings)
+            if not settings:
+                continue
+        saved = apply_core_settings(name, plugin_id, settings)
+        if lastwritten is None:
+            (report if saved.startswith("OK") else handoffs).append(f"core settings {plugin_id}: {saved}")
+        elif not saved.startswith("OK"):
+            handoffs.append(f"core settings {plugin_id}: {saved}")
+        elif lastwritten.confirm("core", plugin_id, settings):
+            handoffs.append(f"core settings {plugin_id}: saved, but .obsidian/{plugin_id}.json does not read back the values")
     # Excluded files (Settings -> Files and links), so build output and caches stay out of search and graph.
     excluded = excluded_files_for(manifest, profile)
     if excluded:
-        result = apply_excluded_files(name, excluded)
-        (report if result.startswith("OK") else handoffs).append(f"excluded files: {result}")
+        saved = apply_excluded_files(name, excluded)
+        if lastwritten is not None and saved.startswith("OK") and '"added":0' in saved:
+            pass   # nothing was missing
+        else:
+            (report if saved.startswith("OK") else handoffs).append(f"excluded files: {saved}")
     # CSS snippets every vault gets (John, 2026-10-29, "yes, just do it" on the wide-snippet card of
     # obsidian-vault-lifecycle): written once through Obsidian's adapter, never over an existing file of that name.
     for entry in snippets_for(manifest, profile):
-        result = apply_snippet(name, entry)
-        (report if result.startswith("OK") else handoffs).append(f"snippet {entry['name']}: {result}")
+        saved = apply_snippet(name, entry, enable_existing=lastwritten is None)
+        if lastwritten is not None and saved.startswith("OK") and '"written":false' in saved:
+            continue   # the snippet was there: switched on or off by hand, left as it is
+        (report if saved.startswith("OK") else handoffs).append(f"snippet {entry['name']}: {saved}")
     # Bases (*.base) bookmarked so each is one click away in the Bookmarks pane (John, 2026-10-19).
     if bookmark_bases_for(manifest, profile):
         for line in bookmark_bases(name, path):
@@ -790,7 +845,7 @@ def setup(path, profile, extras, register, roster):
     # Selectors is in (John, 2026-10-29, on the obsidian-vault-lifecycle card: "yes. on the obsidian setup").
     if "custom-selectors" in installed_plugins(name):
         line = watchbill_dropdown(path)
-        if line:
+        if line and not (lastwritten is not None and line.startswith("OK unchanged")):
             (report if line.startswith("OK") else handoffs).append(line)
     # BRAT stays ON, with update-at-startup, wherever a BRAT-installed plugin lives, so John's GitHub plugins
     # update themselves (brat_auto_update_for). Before 0.1.12 the tool switched BRAT off here, so BRAT's own
@@ -799,11 +854,23 @@ def setup(path, profile, extras, register, roster):
         if "obsidian42-brat" not in enabled_plugins(name):
             cli("plugin:enable", "id=obsidian42-brat", vault=name)
             time.sleep(2)
-        result = apply_settings(name, "obsidian42-brat", {"updateAtStartup": True})
-        (report if result.startswith("OK") else handoffs).append(f"BRAT left on, update at startup: {result}")
+        brat_settings = {"updateAtStartup": True}
+        if lastwritten is not None:
+            brat_settings = lastwritten.plan("plugin", "obsidian42-brat", brat_settings)
+        if brat_settings:
+            saved = apply_settings(name, "obsidian42-brat", brat_settings)
+            if lastwritten is None:
+                (report if saved.startswith("OK") else handoffs).append(f"BRAT left on, update at startup: {saved}")
+            elif not saved.startswith("OK"):
+                handoffs.append(f"BRAT update at startup: {saved}")
+            elif lastwritten.confirm("plugin", "obsidian42-brat", brat_settings):
+                handoffs.append("BRAT update at startup: saved, but its data.json does not read back the value")
     elif "obsidian42-brat" not in to_enable and brat_switched_on[0]:
         # Never switch off a plugin someone switched on: only BRAT, if this run switched it on.
         cli("plugin:disable", "id=obsidian42-brat", vault=name)
+    if result is not None:
+        result["report"], result["handoffs"] = report, handoffs
+        return 1 if handoffs else 0
     time.sleep(3)
     enabled_now = enabled_plugins(name)
     installed_now = installed_plugins(name)
@@ -817,6 +884,1705 @@ def setup(path, profile, extras, register, roster):
     if roster:
         print("  Toggle plugins in Obsidian: Settings -> Community plugins.")
     return 1 if handoffs else 0
+
+
+# ------------------------------------------------------------------------------ setup (loop 1)
+#
+# `setup <path>`: obsidian-vault-lifecycle's loop 1 (its design D2, sections 2 and 3), stages 1 to 3 and 5:
+#   1 vault        register the folder with Obsidian when it is not a vault yet
+#   2 defaults     plugins, their settings, core settings, snippets: `apply`'s work, under the last-written rule
+#   3 left-out     compute the left-out list (rules A to G) and the settings omit list; write both through
+#                  LiveSync's own settings call when LiveSync is loaded in the vault
+#   5 record       what was done and measured, into the vault's record in obsidian-vault-lifecycle's home
+# Stage 4 (the push to LiveSync) is not built in this version: `--no-sync` is the only complete mode, and
+# without it the command says so and exits 2 after stage 3. Nothing here reads a secret or the Keychain,
+# calls `op`, or asks LiveSync to push, fetch, or rebuild.
+#
+# Idempotent: each stage reads first and does only what is missing; a run on a proper vault changes nothing
+# and says so. Exit 0 done, 1 done with hand-offs, 2 stopped (the reason is on the record).
+
+SETUP_STOP = 2
+VAULT_FILE = ".vault-sync.yaml"           # the vault's own file: John's choices of what it leaves out
+VAULT_FILE_ENTRY = r"^\.vault-sync\.yaml$"  # on the left-out list regardless (D2 section 3)
+VAULT_FILE_KEYS = {"version", "extra", "code", "include", "leave_out"}
+VAULT_FILE_MAX_BYTES = 64 * 1024
+LIVESYNC = "obsidian-livesync"
+LIVESYNC_SEPARATOR = "|[]|"               # how LiveSync joins syncIgnoreRegEx entries
+SETUP_HEADING = "## Setup state"
+STOP_POLICIES = ("hold", "never", "obsidian-sync")
+WALK_PRUNE = {".git", ".obsidian"}   # .obsidian is the settings omit list's; .trash is judged like any folder (round 5)
+LOCK_WAIT_DEFAULT = 30.0
+
+
+class Stop(Exception):
+    """A stop: exit 2, the reason on the record (D2 section 2, "It stops and says why")."""
+
+
+# ---- where the records and the locks are (obsidian-vault-lifecycle's protocol, its vault_lifecycle/lock.py)
+
+def records_dir():
+    """The folder of vault records, or None when there is none (setup then prints what it would have recorded).
+    $OBSIDIAN_VAULT_SETUP_RECORDS (`none` for none), else $VAULT_LIFECYCLE_HOME/vaults, else
+    ~/dev/obsidian-vault-lifecycle/vaults; a folder that does not exist means none."""
+    explicit = os.environ.get("OBSIDIAN_VAULT_SETUP_RECORDS")
+    if explicit:
+        if explicit.strip().lower() == "none":
+            return None
+        folder = os.path.expanduser(explicit)
+    else:
+        home = os.environ.get("VAULT_LIFECYCLE_HOME") or "~/dev/obsidian-vault-lifecycle"
+        folder = os.path.join(os.path.expanduser(home), "vaults")
+    return folder if os.path.isdir(folder) else None
+
+
+def tilde(path):
+    path = os.path.expanduser(str(path)).rstrip("/")
+    if path == HOME:
+        return "~"
+    return "~/" + path[len(HOME) + 1:] if path.startswith(HOME + "/") else path
+
+
+def record_slug(home):
+    """The record's file name, as obsidian-vault-lifecycle's records.slug makes it (`~/dev/docket` -> `dev-docket`)."""
+    import re
+    path = tilde(home)
+    if path.startswith("~/"):
+        path = path[2:]
+    path = re.sub(r"[^a-z0-9._-]+", "-", path.lstrip("/").lower())
+    return re.sub(r"-{2,}", "-", path).strip("-")
+
+
+def lock_dir():
+    explicit = os.environ.get("VAULT_LIFECYCLE_LOCK_DIR")
+    if explicit:
+        return os.path.expanduser(explicit)
+    state = os.environ.get("VAULT_LIFECYCLE_STATE_DIR") or "~/Library/Application Support/vault-lifecycle"
+    return os.path.join(os.path.expanduser(state), "locks")
+
+
+class VaultLock:
+    """One writer per vault (D2 section 2): an exclusive flock on <lock folder>/<slug>.lock, released when the
+    holder exits or dies; the holder names itself in the file; a writer waits, then gives up with a Stop."""
+
+    def __init__(self, home, what, wait=None):
+        self.path = os.path.join(lock_dir(), record_slug(home) + ".lock")
+        self.what = what
+        self.wait = float(os.environ.get("VAULT_LIFECYCLE_LOCK_WAIT") or LOCK_WAIT_DEFAULT) if wait is None else wait
+        self.fh = None
+
+    def __enter__(self):
+        import fcntl
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        fh = open(self.path, "a+")
+        deadline = time.monotonic() + self.wait
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    fh.seek(0)
+                    holder = fh.read().strip() or "an unnamed writer"
+                    fh.close()
+                    raise Stop(f"another writer has this vault ({holder}); gave up after {self.wait:g} s, run again when it is done")
+                time.sleep(0.1)
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"pid {os.getpid()}, {who()}, {self.what}, since {stamp()}\n")
+        fh.flush()
+        self.fh = fh
+        return self
+
+    def __exit__(self, *exc):
+        import fcntl
+        if self.fh:
+            self.fh.seek(0)
+            self.fh.truncate()
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+            self.fh.close()
+            self.fh = None
+        return False
+
+
+def who():
+    return os.environ.get("HERDR_AGENT_NAME") or os.environ.get("USER") or "unknown"
+
+
+def stamp():
+    fixed = os.environ.get("VAULT_LIFECYCLE_NOW")
+    if fixed:
+        return fixed
+    import datetime
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def log_time():
+    import datetime
+    fixed = os.environ.get("VAULT_LIFECYCLE_NOW")
+    t = datetime.datetime.fromisoformat(fixed) if fixed else datetime.datetime.now().astimezone()
+    return t.strftime("%Y-%m-%d %H:%M %Z")
+
+
+def write_atomic(path, text):
+    """Write through a uniquely named temporary file in the same folder, renamed into place."""
+    import tempfile
+    folder = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# ---- the record: frontmatter fields Bases read, and a `## Setup state` block only this tool writes
+
+def _scalar(value):
+    """A frontmatter value as obsidian-vault-lifecycle's records.dump_frontmatter writes it."""
+    if value is None:
+        return ""
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(json.dumps(str(v), ensure_ascii=False) for v in value) + "]"
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def parse_record(text):
+    if not text.startswith("---\n"):
+        raise ValueError("no frontmatter")
+    end = text.find("\n---\n", 4)
+    if end < 0:
+        raise ValueError("unterminated frontmatter")
+    fm = yaml.safe_load(text[4:end]) or {}
+    if not isinstance(fm, dict):
+        raise ValueError("frontmatter is not a mapping")
+    return fm, text[end + 5:]
+
+
+def dump_record(fm, body):
+    lines = [f"{k}: {_scalar(v)}" if _scalar(v) else f"{k}:" for k, v in fm.items()]
+    return "---\n" + "\n".join(lines) + "\n---\n" + body
+
+
+def add_log(body, line):
+    """One line at the end of the body's `## Log` section (obsidian-vault-lifecycle's records.add_log)."""
+    line = line if line.startswith("- ") else "- " + line
+    lines = body.rstrip("\n").split("\n") if body.strip() else []
+    try:
+        start = next(i for i, l in enumerate(lines) if l.strip() == "## Log")
+    except StopIteration:
+        lines += ["", "## Log", ""]
+        start = len(lines) - 2
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    insert = end
+    while insert > start + 1 and not lines[insert - 1].strip():
+        insert -= 1
+    if insert == start + 1:
+        lines.insert(insert, "")
+        insert += 1
+    lines.insert(insert, line)
+    return "\n".join(lines) + "\n"
+
+
+def read_setup_block(body):
+    """The tool's own state, a YAML block under `## Setup state` in the record's body ({} when none)."""
+    lines = body.split("\n")
+    try:
+        start = next(i for i, l in enumerate(lines) if l.strip() == SETUP_HEADING)
+    except StopIteration:
+        return {}
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    section = "\n".join(lines[start + 1:end])
+    a = section.find("```yaml\n")
+    b = section.find("\n```", a + 8)
+    if a < 0 or b < 0:
+        raise ValueError("the record's Setup state block is not a yaml code block")
+    data = yaml.safe_load(section[a + 8:b]) or {}
+    if not isinstance(data, dict):
+        raise ValueError("the record's Setup state block is not a mapping")
+    return data
+
+
+def write_setup_block(body, data):
+    """The body with its `## Setup state` section replaced by `data` (made just before `## Log` when missing)."""
+    text = yaml.safe_dump(data, sort_keys=True, allow_unicode=True, default_flow_style=False, width=1000)
+    section = [SETUP_HEADING, "",
+               "Written by `obsidian-vault-setup setup` only (D2 sections 2 and 3): the value it last wrote for each "
+               "setting it manages, a write it has announced and not yet read back, the values kept as set by hand, "
+               "the left-out list as written, and the vault's own file as last seen.", "",
+               "```yaml", text.rstrip("\n"), "```", ""]
+    lines = body.rstrip("\n").split("\n") if body.strip() else []
+    try:
+        start = next(i for i, l in enumerate(lines) if l.strip() == SETUP_HEADING)
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+        lines[start:end] = section
+    except StopIteration:
+        log = next((i for i, l in enumerate(lines) if l.strip() == "## Log"), len(lines))
+        lines[log:log] = section
+    return "\n".join(lines) + "\n"
+
+
+class VaultRecord:
+    """The vault's record in obsidian-vault-lifecycle's home, or the stand-in when there is none (then every save
+    prints instead of writing). Saves re-read the file and carry over only this tool's own fields, its block and
+    the Log lines it added (D2 section 2, one writer per vault); the caller holds the vault's lock."""
+
+    OWN_FIELDS = ("filter_undecided", "filter_kept", "filter_dropped", "filter_extra", "setup_state", "setup_changed")
+
+    def __init__(self, folder, home):
+        self.folder = folder
+        self.path = os.path.join(folder, record_slug(home) + ".md") if folder else None
+        self.exists = bool(self.path and os.path.exists(self.path))
+        self.fm, self.body, self.block = {}, "", {}
+        self.original = None
+        self.new_logs = []
+        self.touched = set()
+        if self.exists:
+            with open(self.path, encoding="utf-8") as f:
+                self.original = f.read()
+            try:
+                self.fm, self.body = parse_record(self.original)
+                self.block = read_setup_block(self.body)
+            except (ValueError, yaml.YAMLError) as e:
+                raise Stop(f"the vault's record {tilde(self.path)} does not parse ({e}); it is left as it is")
+
+    def set(self, key, value):
+        self.fm[key] = value
+        self.touched.add(key)
+
+    def log(self, text):
+        self.new_logs.append(f"{log_time()}, obsidian-vault-setup setup ({who()}, session "
+                             f"{os.environ.get('CLAUDE_SESSION_ID') or 'none'}): {text}")
+
+    def save(self):
+        """Write when something changed. Returns True when it wrote."""
+        if not self.exists:
+            return False
+        with open(self.path, encoding="utf-8") as f:
+            disk = f.read()
+        fm, body = parse_record(disk)
+        for key in self.touched:
+            fm[key] = self.fm[key]
+        body = write_setup_block(body, self.block)
+        for line in self.new_logs:
+            body = add_log(body, line)
+        text = dump_record(fm, body)
+        self.new_logs = []
+        self.fm, self.body = fm, body
+        if text == disk:
+            return False
+        write_atomic(self.path, text)
+        return True
+
+    def changed_since_read(self):
+        if not self.exists:
+            return False
+        with open(self.path, encoding="utf-8") as f:
+            return f.read() != self.original
+
+    def commit(self, message):
+        """Plain git when the records' folder is a repository, nothing when it is not; one retry when the
+        commit meets another (D2 sections 2 and 7). Returns a line for the report, or None."""
+        if not self.exists or os.environ.get("VAULT_LIFECYCLE_NO_COMMIT") == "1":
+            return None
+        if not self.changed_since_read():
+            return None
+        folder = self.folder
+        probe = subprocess.run(["git", "-C", folder, "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+        if probe.returncode or probe.stdout.strip() != "true":
+            return "record written, not committed: its folder is not a git repository"
+        sid = os.environ.get("CLAUDE_SESSION_ID")
+        trailers = ["--trailer", f"Claude-Session-Id: {sid}", "--trailer", f"Resume: claude --resume {sid}"] if sid else []
+        rel = os.path.relpath(self.path, folder)
+        detail = ""
+        for attempt in (1, 2):
+            add = subprocess.run(["git", "-C", folder, "add", "--", rel], capture_output=True, text=True)
+            out = add if add.returncode else subprocess.run(
+                ["git", "-C", folder, "commit", "-q", "-m", message] + trailers + ["--", rel], capture_output=True, text=True)
+            detail = (out.stdout + out.stderr).strip()
+            if out.returncode == 0:
+                self.original = open(self.path, encoding="utf-8").read()
+                return None
+            if attempt == 1 and ("index.lock" in detail or "another git process" in detail.lower()):
+                time.sleep(1.5)
+                continue
+            break
+        return f"record written, not committed: {detail[:200]}"
+
+
+# ---- the last-written rule (D2 section 2, "Never over a value set by hand"; "A run that is cut off")
+
+ABSENT = "(absent)"   # how an absent setting is written on the record
+
+
+def _canon(value):
+    return json.dumps(value, sort_keys=True)
+
+
+def flatten_settings(settings, prefix=()):
+    """[(path tuple, value)] for each leaf of a settings mapping; a mapping recurses, anything else is a leaf."""
+    out = []
+    for key, value in (settings or {}).items():
+        if isinstance(value, dict) and value:
+            out.extend(flatten_settings(value, prefix + (str(key),)))
+        else:
+            out.append((prefix + (str(key),), value))
+    return out
+
+
+def nest(pairs):
+    """{a: {b: v}} from [((a, b), v)]."""
+    out = {}
+    for path, value in pairs:
+        node = out
+        for key in path[:-1]:
+            node = node.setdefault(key, {})
+        node[path[-1]] = value
+    return out
+
+
+def settings_file(vault_path, kind, plugin_id):
+    """Where Obsidian keeps a setting's value: a community plugin's data.json, or a core plugin's <id>.json."""
+    if kind == "plugin":
+        return os.path.join(vault_path, ".obsidian", "plugins", plugin_id, "data.json")
+    return os.path.join(vault_path, ".obsidian", f"{plugin_id}.json")
+
+
+def read_setting(vault_path, kind, plugin_id, path):
+    """The value as stored in the file (never the running plugin's memory; Test 4 of 2026-12-06), or ABSENT."""
+    try:
+        with open(settings_file(vault_path, kind, plugin_id), encoding="utf-8") as f:
+            node = json.load(f)
+    except (OSError, ValueError):
+        return ABSENT
+    for key in path:
+        if not isinstance(node, dict) or key not in node:
+            return ABSENT
+        node = node[key]
+    return node
+
+
+class LastWritten:
+    """The rule, per managed setting (a leaf of a plugin's or a core plugin's settings in the defaults file):
+    - a write announced on the record and not read back (a cut-off run): finished if the value is there,
+      dropped if not, then the rule runs as usual;
+    - --adopt-defaults: any value other than the default is written;
+    - absent and never written: written;
+    - present and equal to the default: adopted (recorded, nothing written);
+    - equal to what the tool last wrote: unchanged, or written when the default has changed since;
+    - anything else is set by hand: kept, reported on the record once (not on every run).
+    A lost record means nothing was ever written: every present value counts as set by hand."""
+
+    def __init__(self, vault_path, block, adopt=False, persist=None):
+        self.vault_path = vault_path
+        self.last = dict(block.get("last_written") or {})
+        self.pending = dict(block.get("pending") or {})
+        self.kept = dict(block.get("kept_by_hand") or {})
+        self.adopt = adopt
+        self.persist = persist or (lambda: None)
+        self.events = []   # (status, key, value)
+
+    @staticmethod
+    def key(kind, plugin_id, path):
+        return f"{kind}:{plugin_id}:{'.'.join(path)}"
+
+    def state(self):
+        return {"last_written": self.last, "pending": self.pending, "kept_by_hand": self.kept}
+
+    def plan(self, kind, plugin_id, settings):
+        """The part of `settings` to write now (nested, as the save calls take it); announces it on the record."""
+        to_write = []
+        for path, default in flatten_settings(settings):
+            k = self.key(kind, plugin_id, path)
+            current = read_setting(self.vault_path, kind, plugin_id, path)
+            if k in self.pending:
+                announced = self.pending.pop(k)
+                if current != ABSENT and _canon(current) == _canon(announced):
+                    self.last[k] = announced
+                    self.events.append(("finished", k, announced))
+            last = self.last.get(k, ABSENT) if k in self.last else None
+            same_as_default = current != ABSENT and _canon(current) == _canon(default)
+            if self.adopt and not same_as_default:
+                to_write.append((path, default, k, "written (--adopt-defaults)"))
+            elif current == ABSENT and last is None:
+                to_write.append((path, default, k, "written"))
+            elif same_as_default:
+                if last is None or _canon(last) != _canon(default):
+                    self.last[k] = default
+                    self.events.append(("adopted", k, default))
+                self.kept.pop(k, None)
+            elif last is not None and _canon(current) == _canon(last):
+                to_write.append((path, default, k, "written (the default changed)"))
+            else:
+                if k not in self.kept or _canon(self.kept[k]) != _canon(current):
+                    self.kept[k] = current
+                    self.events.append(("kept: set by hand", k, current))
+        for path, default, k, _status in to_write:
+            self.pending[k] = default
+        if to_write:
+            self.persist()   # the intent is on the record before anything is written
+        self._statuses = {k: status for _p, _d, k, status in to_write}
+        return nest([(path, default) for path, default, _k, _s in to_write])
+
+    def _on_disk(self, plugin_id):
+        try:
+            with open(os.path.join(self.vault_path, ".obsidian", "community-plugins.json"), encoding="utf-8") as f:
+                return plugin_id in json.load(f)
+        except (OSError, ValueError):
+            return False
+
+    def temporarily_on(self):
+        return [k.split(":", 1)[1] for k in list(self.pending) if k.startswith("temporarily_on:")]
+
+    def announce_temporary(self, plugin_id):
+        self.pending[f"temporarily_on:{plugin_id}"] = True
+        self.persist()
+
+    def clear_temporary(self, plugin_id):
+        if self.pending.pop(f"temporarily_on:{plugin_id}", None) is not None:
+            self.persist()
+
+    def may_enable(self, plugin_id, is_on, installed_now=False):
+        """A plugin of the profile is a managed setting too (the lead designer's decisions, rounds 2 and 3,
+        2026-12-10). On: adopted. Off, and the tool had switched it on: a person switched it off, so it stays off,
+        reported once. Off, and the tool has no memory of it (a first run, a lost record, no records folder): the
+        state was set by hand and is kept, unless this run installed the plugin or --adopt-defaults is given.
+        Returns whether to switch it on."""
+        k = f"enabled:{plugin_id}"
+        if k in self.pending:
+            if self.pending.pop(k) is True and is_on:
+                self.last[k] = True
+                self.events.append(("finished", k, True))
+        if is_on:
+            if self.last.get(k) is not True:
+                self.last[k] = True
+                self.events.append(("adopted", k, True))
+            self.kept.pop(k, None)
+            return True
+        if self.adopt or installed_now:
+            return True
+        if self.kept.get(k) is not False:
+            self.kept[k] = False
+            self.events.append(("kept: set by hand", k, False))
+        return False
+
+    def announce_enable(self, plugin_id):
+        self.pending[f"enabled:{plugin_id}"] = True
+        self.persist()
+
+    def confirm_enabled(self, plugin_id, tries=5):
+        k = f"enabled:{plugin_id}"
+        for _ in range(tries):
+            if self._on_disk(plugin_id):
+                self.pending.pop(k, None)
+                self.last[k] = True
+                self.events.append(("written", k, True))
+                return True
+            time.sleep(0.4)
+        return False
+
+    def confirm(self, kind, plugin_id, written, tries=5):
+        """Read each written value back from its file; a value that is there moves from pending to last written.
+        Returns the keys that did not read back (they stay announced; the next run settles them)."""
+        missing = []
+        for path, value in flatten_settings(written):
+            k = self.key(kind, plugin_id, path)
+            for attempt in range(tries):
+                current = read_setting(self.vault_path, kind, plugin_id, path)
+                if current != ABSENT and _canon(current) == _canon(value):
+                    break
+                time.sleep(0.4)
+            else:
+                missing.append(k)
+                continue
+            self.pending.pop(k, None)
+            self.last[k] = value
+            self.kept.pop(k, None)
+            self.events.append((getattr(self, "_statuses", {}).get(k, "written"), k, value))
+        return missing
+
+
+# ---- the vault's own file (D2 section 3): John's choices only, read as untrusted
+
+def _safe_rel(path):
+    return (isinstance(path, str) and path.strip() and not path.startswith("/") and "\x00" not in path
+            and ".." not in path.replace("\\", "/").split("/"))
+
+
+def read_vault_file(vault_path):
+    """(choices, raw text or None). Missing means no choices. Refused (Stop): a symbolic link, not a plain file,
+    too big, not YAML, not a mapping, an unknown key, no `version: 1`, a bad value."""
+    import re
+    path = os.path.join(vault_path, VAULT_FILE)
+    if os.path.islink(path):
+        raise Stop(f"{VAULT_FILE} is a symbolic link: refused (the file is read only from the vault's real folder)")
+    if not os.path.exists(path):
+        return {"extra": [], "code": None, "include": [], "leave_out": []}, None
+    if not os.path.isfile(path):
+        raise Stop(f"{VAULT_FILE} is not a plain file: refused")
+    if os.path.getsize(path) > VAULT_FILE_MAX_BYTES:
+        raise Stop(f"{VAULT_FILE} is over {VAULT_FILE_MAX_BYTES // 1024} KB: refused")
+    with open(path, encoding="utf-8", errors="strict") as f:
+        raw = f.read()
+    try:
+        data = yaml.safe_load(raw)
+    except yaml.YAMLError as e:
+        raise Stop(f"{VAULT_FILE} does not parse ({str(e).splitlines()[0]}): nothing is read from a half-read file")
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise Stop(f"{VAULT_FILE} is not a mapping of keys")
+    unknown = sorted(set(map(str, data)) - VAULT_FILE_KEYS)
+    if unknown:
+        raise Stop(f"{VAULT_FILE} has unknown keys ({', '.join(unknown)}): refused; it may hold only "
+                   + ", ".join(sorted(VAULT_FILE_KEYS)))
+    if data.get("version") != 1:
+        raise Stop(f"{VAULT_FILE} has no `version: 1` (it says {data.get('version')!r}): refused")
+    extra = data.get("extra") or []
+    if not isinstance(extra, list) or not all(isinstance(e, str) and e for e in extra):
+        raise Stop(f"{VAULT_FILE}: `extra` must be a list of regular expressions")
+    for entry in extra:
+        if entry.replace("\n", "").replace(" ", "").startswith("!!"):
+            raise Stop(f"{VAULT_FILE}: `extra` entry {entry!r} starts with !!, which LiveSync reads as an inverted pattern "
+                       "(it would leave out every path the rest does not match); setup never writes one")
+        if LIVESYNC_SEPARATOR in entry:
+            raise Stop(f"{VAULT_FILE}: `extra` entry {entry!r} holds LiveSync's separator {LIVESYNC_SEPARATOR}")
+        try:
+            re.compile(entry)
+        except re.error as e:
+            raise Stop(f"{VAULT_FILE}: `extra` entry {entry!r} is not a regular expression ({e})")
+    code = data.get("code")
+    if code not in (None, "include", "exclude"):
+        raise Stop(f"{VAULT_FILE}: `code` must be include or exclude, not {code!r}")
+    lists = {}
+    for key in ("include", "leave_out"):
+        value = data.get(key) or []
+        if not isinstance(value, list) or not all(_safe_rel(p) for p in value):
+            raise Stop(f"{VAULT_FILE}: `{key}` must be a list of paths inside the vault (no leading /, no ..)")
+        # Only slashes are trimmed: a name that begins or ends with a space, U+00A0 or U+202F keeps it (round 11;
+        # Python's strip() removed those and the shortened path matched nothing, so the file synced).
+        lists[key] = [p.strip("/") for p in value]
+    return {"extra": extra, "code": code, "include": lists["include"], "leave_out": lists["leave_out"]}, raw
+
+
+def write_vault_file(vault_path, raw_before, data):
+    """Write the vault's own file (the first run's fold of a record's filter_extra), never over a change made since
+    it was read; left uncommitted for the vault's own project (the tool never commits in another home)."""
+    path = os.path.join(vault_path, VAULT_FILE)
+    now = open(path, encoding="utf-8").read() if os.path.exists(path) else None
+    if now != raw_before:
+        raise Stop(f"{VAULT_FILE} changed while setup was reading it: run again")
+    body = {"version": 1}
+    for key in ("extra", "code", "include", "leave_out"):
+        if data.get(key):
+            body[key] = data[key]
+    text = ("# What this vault leaves out of LiveSync: John's choices only (obsidian-vault-setup setup reads it;\n"
+            "# obsidian-vault-lifecycle D2 section 3). An include counts only with his confirmed decision on the record.\n"
+            + yaml.safe_dump(body, sort_keys=False, allow_unicode=True))
+    write_atomic(path, text)
+    return text
+
+
+# ---- the left-out rules A to G (D2 section 3)
+
+def _escape(path):
+    """Escape a path for an entry valid both in Python and in JavaScript (with or without the u flag): only the
+    regular-expression syntax characters and `/` are escaped (Python's re.escape also escapes `-`, which a
+    JavaScript pattern with the u flag refuses)."""
+    return "".join(STRIPPED_BY_LIVESYNC.get(c) or ("\\" + c if c in "\\^$.|?*+()[]{}/" else c) for c in path)
+
+
+# LiveSync removes every line feed and space from the whole list before it splits it (parseCustomRegExpList, quoted
+# at LIVESYNC_MODEL_JS), so no entry may carry meaning in one: they are written as escapes. A carriage return and a
+# tab are written the same way, so the list holds no raw control character at all (round 7).
+STRIPPED_BY_LIVESYNC = {" ": "\\x20", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def encode_pattern(pattern):
+    """A pattern from the vault's own file as the tool writes it: a space, line feed, carriage return or tab (raw, or
+    after a backslash) becomes its escape, and a leading `!` is escaped so LiveSync never reads `!!` as its inversion.
+    The meaning is unchanged in both engines."""
+    out, i = [], 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\" and i + 1 < len(pattern):
+            nxt = pattern[i + 1]
+            out.append(STRIPPED_BY_LIVESYNC.get(nxt) or pattern[i:i + 2])
+            i += 2
+            continue
+        out.append(STRIPPED_BY_LIVESYNC.get(c, c))
+        i += 1
+    text = "".join(out)
+    return "\\" + text if text.startswith("!") else text
+
+
+def obsidian_name(path):
+    """The name Obsidian hands LiveSync for a path on disk: its normalizePath (quoted at OBSIDIAN_NORMALIZE_JS):
+    runs of slashes and backslashes become one /, slashes at both ends go, U+00A0 and U+202F become a space, NFC."""
+    import re
+    import unicodedata
+    p = re.sub(r"[\\/]+", "/", path)
+    p = re.sub(r"^/+|/+$", "", p) or "/"
+    return unicodedata.normalize("NFC", p.replace("\u00a0", " ").replace("\u202f", " "))
+
+
+def entry_forms(rel):
+    """Every form of a path an entry is written for (round 9: exact entries): as stored on disk, composed, decomposed,
+    and as Obsidian names it."""
+    return list(dict.fromkeys(name_forms(rel) + [obsidian_name(rel)]))
+
+
+def path_entry(rel, is_dir):
+    """The anchored entry that leaves out exactly one path: `^…\\/` for a folder, `^…$` for a file. Every character is
+    literal: regular-expression characters escaped, and what LiveSync strips (space, line feed, carriage return, tab)
+    written as its escape (round 7); letters of any script and emoji stay as they are (round 9)."""
+    return "^" + _escape(rel.rstrip("/")) + ("\\/" if is_dir else "$")
+
+
+def repository_marker(vault_path):
+    """The `.git` entry (a folder, or a file naming one) in the vault's folder or any folder above it, or None.
+    Any such entry makes the vault part of a repository whose ignore files rule B must read."""
+    folder = os.path.realpath(vault_path)
+    while True:
+        marker = os.path.join(folder, ".git")
+        if os.path.lexists(marker):
+            return marker
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return None
+        folder = parent
+
+
+def has_ignore_file(vault_path):
+    for dirpath, dirnames, filenames in os.walk(vault_path, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in WALK_PRUNE]
+        if ".gitignore" in filenames:
+            return True
+    return False
+
+
+def git_environment():
+    """The environment git runs in: every GIT_* variable removed (a GIT_DIR or GIT_WORK_TREE set by a hook would
+    point git at another repository; verifier, round 3)."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def nfc(path):
+    import unicodedata
+    return unicodedata.normalize("NFC", path)
+
+
+def name_forms(path):
+    """The forms of a path an entry must match: as stored on disk, composed (NFC) and decomposed (NFD)."""
+    import unicodedata
+    return list(dict.fromkeys([path, unicodedata.normalize("NFC", path), unicodedata.normalize("NFD", path)]))
+
+
+def _text(data):
+    return data.decode("utf-8", "replace") if isinstance(data, bytes) else (data or "")
+
+
+def _git(args, cwd=None, timeout=300, binary=False):
+    """git with the scrubbed environment, -z output and unquoted paths, read as bytes (round 5: in text mode Python
+    turns a carriage return inside a name into a line feed). stderr comes back as text; stdout as bytes when
+    `binary`, else as text."""
+    out = subprocess.run(["git", "-c", "core.quotepath=false"] + args, capture_output=True,
+                         timeout=timeout, env=git_environment(), cwd=cwd or "/")
+    stdout = out.stdout if binary else (out.stdout.decode("utf-8", "surrogateescape") if isinstance(out.stdout, bytes) else out.stdout)
+    return subprocess.CompletedProcess(out.args, out.returncode, stdout, _text(out.stderr))
+
+
+def split_names(data):
+    """git's -z output split on NUL only, each name decoded after the split (surrogateescape keeps any byte)."""
+    if isinstance(data, str):
+        data = data.encode("utf-8", "surrogateescape")
+    return [part.decode("utf-8", "surrogateescape") for part in data.split(b"\0") if part]
+
+
+def case_insensitive(vault_path):
+    """True when the vault's own volume ignores case: an existing entry's name with its case swapped resolves to the
+    same file (checked once per run, on the vault's first entry with a cased letter, else on the vault's folder)."""
+    try:
+        names = sorted(os.listdir(vault_path))
+    except OSError:
+        names = []
+    candidates = [os.path.join(vault_path, n) for n in names if n.swapcase() != n]
+    base = os.path.basename(os.path.realpath(vault_path))
+    if base.swapcase() != base:
+        candidates.append(os.path.realpath(vault_path))
+    for path in candidates[:1]:
+        flipped = os.path.join(os.path.dirname(path), os.path.basename(path).swapcase())
+        try:
+            a, b = os.lstat(path), os.lstat(flipped)
+        except OSError:
+            return False
+        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+    return False
+
+
+def same_entry(a, b):
+    """True when two paths lead to the same entry on disk, never following a link (device and inode of lstat)."""
+    try:
+        x, y = os.lstat(a), os.lstat(b)
+    except OSError:
+        return False
+    return (x.st_dev, x.st_ino) == (y.st_dev, y.st_ino)
+
+
+def name_key(case_folded):
+    """The bucket a name is compared in: composed (NFC), and case-folded too on a volume that ignores case (round 5:
+    a case-only rename on such a volume left tracked notes out for good). A case-folded match counts only when the
+    volume itself says the two names are one entry (same_entry), so a fold wider than the volume's (Python folds ß
+    to ss) can never let a file in."""
+    if case_folded:
+        return lambda name: nfc(name).casefold()
+    return nfc
+
+
+def link_entry(rel):
+    """One entry for a symbolic link's own name that also covers everything beneath it (a link to a folder is a
+    folder to LiveSync, a link to a file a file)."""
+    return "^" + _escape(rel.rstrip("/")) + "(\\/|$)"
+
+
+def _rule_b_stop(what, out=None, error=None):
+    detail = error or (_text(out.stderr or out.stdout).strip() if out is not None else "") or "no answer"
+    return Stop(f"rule B cannot be computed: {what} ({detail.splitlines()[0][:160]}); no left-out list is written without it")
+
+
+def _clean(out, what):
+    """Rule B accepts only a clean answer: exit 0 and nothing on stderr (a warning counts: an unreadable .gitignore
+    is only a warning to git)."""
+    if out.returncode or out.stderr.strip():
+        raise _rule_b_stop(what, out)
+    return out
+
+
+def _whole_vault_ignored(vault_path, top):
+    """Stop when the repository ignores the vault's folder or one of the folders between it and the repository's
+    top: the message names the ignore file and line, and what a person can do (never git's own error text)."""
+    rel = os.path.relpath(os.path.realpath(vault_path), top)
+    if rel in (".", ""):
+        return
+    parts = rel.split(os.sep)
+    for i in range(1, len(parts) + 1):
+        folder = "/".join(parts[:i]) + "/"
+        try:
+            out = _git(["-C", top, "check-ignore", "-v", "--", folder], timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise _rule_b_stop("git could not run", error=f"{e.__class__.__name__}: {e}")
+        if out.returncode == 0 and out.stdout.strip():
+            source = out.stdout.strip().split("\t", 1)[0]   # <ignore file>:<line>:<pattern>
+            whole = "the vault's folder" if i == len(parts) else f"the folder {folder} above the vault"
+            raise Stop(f"git ignores {whole} ({source}): rule B would leave out the whole vault. To sync it, remove "
+                       f"that line from the ignore file; to keep it out, record the vault as not synced")
+        if out.returncode not in (0, 1) or out.stderr.strip():
+            raise _rule_b_stop("git could not say whether the vault's folder is ignored", out)
+
+
+def git_allowed(vault_path):
+    """Rule B as an allow-list (the lead designer's decision, round 4, after three rounds of leaks): the paths git
+    knows and does not ignore (tracked, plus untracked and not ignored), relative to the vault, composed (NFC). A
+    file on disk may sync only when its composed name is in this set, so a wrong or missing answer from git leaves a
+    file out and can never let one in. Returns None when rule B has nothing to read (no repository above the vault
+    and no .gitignore in it).
+
+    In a repository (a `.git` entry in the vault's folder or above it): git must answer cleanly (exit 0, nothing on
+    stderr) for the repository whose `.git` entry is nearest above the vault (a broken inner repository makes git
+    answer for the parent: verifier, round 3), and the vault's folder must not be ignored; otherwise Stop. Outside
+    any repository, a folder with a .gitignore is read with a throwaway git folder, under the same rules."""
+    import tempfile
+    listing = ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."]
+    marker = repository_marker(vault_path)
+    try:
+        if marker:
+            expected = os.path.realpath(os.path.dirname(marker))
+            top = _clean(_git(["-C", vault_path, "rev-parse", "--show-toplevel"], timeout=60),
+                         f"git does not answer for the repository at {short(expected)}")
+            answered = os.path.realpath(top.stdout.strip())
+            if answered != expected:
+                raise _rule_b_stop(f"git answers for the repository at {short(answered)}, not for the one whose .git "
+                                   f"is nearest above the vault ({short(expected)})", error="the nearest repository is unreadable")
+            _whole_vault_ignored(vault_path, answered)
+            out = _clean(_git(["-C", vault_path] + listing, binary=True), "git could not list what the repository ignores")
+        elif has_ignore_file(vault_path):
+            with tempfile.TemporaryDirectory(prefix="ovs-gitignore-") as tmp:
+                _clean(_git(["init", "-q", tmp], timeout=60), "git could not make a throwaway folder to read the .gitignore files")
+                out = _clean(_git([f"--git-dir={tmp}/.git", f"--work-tree={vault_path}", "-C", vault_path] + listing, binary=True),
+                             "git could not read the .gitignore files")
+        else:
+            return None
+    except (OSError, subprocess.SubprocessError) as e:
+        raise _rule_b_stop("git could not run", error=f"{e.__class__.__name__}: {e}")
+    return [p.rstrip("/") for p in split_names(out.stdout)]
+
+
+def _ext(name):
+    return os.path.splitext(name)[1].lower().lstrip(".")
+
+
+def compute_left_out(vault_path, rules, choices=None, code_include=False, confirmed_includes=()):
+    """Apply rules A to G to the folder. `rules` is the defaults file's `sync_filter`; `choices` the vault's own
+    file; `code_include` John's word that this vault keeps its code (the record's filter_code: include);
+    `confirmed_includes` the paths John confirmed for inclusion on the record. Returns a dict:
+      entries     the computed list, in a stable order (patterns first, then one entry per path)
+      reasons     entry -> the rule that made it
+      undecided   [{path, bytes, rule}] (rule G): left out and listed
+      refused     [(path, why)]: an include that is not confirmed, or that a pattern covers
+    Reads only; follows no symbolic link."""
+    import re
+    choices = choices or {"extra": [], "code": None, "include": [], "leave_out": []}
+    und = rules.get("undecided") or {}
+    mb = 1024 * 1024
+    large = float(rules.get("large_file_mb", 20)) * mb
+    image_max = float(und.get("image_mb", 5)) * mb
+    media_max = float(und.get("media_mb", 20)) * mb
+    folder_max = float(und.get("tracked_folder_mb", 100)) * mb
+    photo_min = int(und.get("photo_folder_min", 20))
+    images = set(rules.get("image_extensions") or [])
+    media = set(rules.get("media_extensions") or [])
+    photos = set(und.get("photo_extensions") or [])
+    never = [python_pattern(p) for p in rules.get("never") or []]
+
+    reasons = {}
+    entries = []
+
+    def add(entry, why):
+        if entry not in reasons:
+            reasons[entry] = why
+            entries.append(entry)
+
+    groups = dict(rules.get("default") or {})
+    if code_include:
+        groups.pop("code", None)
+        groups.pop("tests", None)
+    add(VAULT_FILE_ENTRY, "the vault's own file, left out regardless")
+    for group, patterns in groups.items():
+        for p in patterns or []:
+            add(encode_pattern(p), f"A: default list ({group})")
+    for p in rules.get("by_type") or []:
+        add(encode_pattern(p), "D: by type")
+    for p in choices.get("extra") or []:
+        add(encode_pattern(p), "F: the vault's own file (extra)")
+    patterns = [python_pattern(e) for e in list(entries)]
+
+    def by_pattern(rel, is_dir):
+        """Only to prune the other rules' walk, never to decide that a path is covered (rule B writes its own entries
+        whatever matches, and the finished list is checked by JavaScript). A folder counts as matched only when a
+        path beneath it matches, as LiveSync tests file paths."""
+        s = rel.rstrip("/") + ("/~" if is_dir else "")
+        return any(p.search(s) for p in patterns)
+
+    # Include is not built in this cycle (John's pick, 2026-12-11, "Take Include out of this build (Recommended)"):
+    # nothing is ever left in because of an include, confirmed or not; each include line is reported as pending.
+    # `confirmed_includes` is accepted and ignored until the dashboard cycle builds Include.
+    includes = set()
+    include_pending = [p for p in choices.get("include") or []]
+    refused = []
+    leave_out = {p for p in choices.get("leave_out") or []}
+
+    git_listed = git_allowed(vault_path)       # None: rule B has nothing to read
+    folded = case_insensitive(vault_path)
+    fold = name_key(True)
+    allowed = None if git_listed is None else {nfc(p) for p in git_listed}
+    allowed_dirs, by_fold, dirs_by_fold = set(), {}, {}
+    if allowed is not None:
+        for p in allowed:
+            by_fold.setdefault(fold(p), []).append(p)
+            parts = p.split("/")
+            for i in range(1, len(parts)):
+                d = "/".join(parts[:i])
+                allowed_dirs.add(d)
+                dirs_by_fold.setdefault(fold(d), []).append(d)
+
+    def listed_path(rel, folder=False):
+        """Rule B's test: git lists this name (a folder: git lists something beneath it). Exact in composed form;
+        on a volume that ignores case, a case-only difference counts when the volume says it is the same entry."""
+        n = nfc(rel)
+        if n in allowed or (folder and n in allowed_dirs):
+            return True
+        if not folded:
+            return False
+        candidates = by_fold.get(fold(n), []) + (dirs_by_fold.get(fold(n), []) if folder else [])
+        return any(same_entry(os.path.join(vault_path, rel), os.path.join(vault_path, c)) for c in candidates)
+    per_path = []   # (rel, is_dir, why) in walk order
+    undecided = []
+
+    def under(rel, folders):
+        parts = rel.split("/")
+        return any("/".join(parts[:i]) in folders for i in range(1, len(parts) + 1))
+
+
+    sizes = {}      # folder -> bytes that would sync
+    tracked_dirs = []
+    for dirpath, dirnames, filenames in os.walk(vault_path, followlinks=False):
+        rel_dir = os.path.relpath(dirpath, vault_path)
+        rel_dir = "" if rel_dir == "." else rel_dir
+        keep = []
+        for d in sorted(dirnames):
+            rel = f"{rel_dir}/{d}" if rel_dir else d
+            full = os.path.join(dirpath, d)
+            if (not rel_dir and d in WALK_PRUNE) or d == ".git":
+                continue
+            if os.path.islink(full):
+                # Rule B judges a link by its own name and never follows it; the other rules skip links.
+                if allowed is not None and rel not in includes and not listed_path(rel):
+                    per_path.append((rel, "link", "B: a symbolic link git does not list"))
+                continue
+            if rel in includes:
+                keep.append(d)
+                continue
+            if by_pattern(rel, True):
+                continue
+            if rel in leave_out or under(rel, leave_out):
+                per_path.append((rel, True, "F: the vault's own file (leave_out)"))
+                continue
+            if os.path.lexists(os.path.join(full, ".git")):
+                undecided.append({"path": rel + "/", "bytes": _tree_bytes(full), "rule": "G: a git repository inside the vault"})
+                continue
+            if allowed is not None and not listed_path(rel, folder=True):
+                if _has_files(full):
+                    per_path.append((rel, True, "B: git does not list it as tracked or not ignored"))
+                continue
+            try:
+                names = os.listdir(full)
+            except OSError:
+                names = []
+            camera = [n for n in names if _ext(n) in photos and os.path.isfile(os.path.join(full, n))]
+            if len(camera) >= photo_min:
+                undecided.append({"path": rel + "/", "bytes": _tree_bytes(full), "rule": f"G: a folder of photographs ({len(camera)} camera images)"})
+                continue
+            keep.append(d)
+            tracked_dirs.append(rel)
+        dirnames[:] = keep
+        for name in sorted(filenames):
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            full = os.path.join(dirpath, name)
+            if not rel_dir and name == VAULT_FILE:
+                continue
+            if os.path.islink(full):
+                if allowed is not None and rel not in includes and not listed_path(rel):
+                    per_path.append((rel, "link", "B: a symbolic link git does not list"))
+                continue
+            try:
+                size = os.lstat(full).st_size
+            except OSError:
+                continue
+            ext = _ext(name)
+            if rel not in includes:
+                if by_pattern(rel, False):
+                    continue
+                if rel in leave_out:
+                    per_path.append((rel, False, "F: the vault's own file (leave_out)"))
+                    continue
+                if allowed is not None and not listed_path(rel):
+                    per_path.append((rel, False, "B: git does not list it as tracked or not ignored"))
+                    continue
+                protected = any(p.search(rel) for p in never) or (ext in images and size <= image_max)
+                if ext in images and size > image_max:
+                    undecided.append({"path": rel, "bytes": size, "rule": f"G: an image over {image_max / mb:g} MB"})
+                    continue
+                if ext in media and size > media_max:
+                    undecided.append({"path": rel, "bytes": size, "rule": f"G: media over {media_max / mb:g} MB"})
+                    continue
+                if not protected and size > large and ext not in images and ext not in media and ext != "pdf":
+                    per_path.append((rel, False, f"C: a file over {large / mb:g} MB"))
+                    continue
+            parts = rel.split("/")[:-1]
+            for i in range(1, len(parts) + 1):
+                folder = "/".join(parts[:i])
+                sizes[folder] = sizes.get(folder, 0) + size
+    # The smallest folders over the limit, deepest first; a folder whose children over the limit are listed is
+    # judged again on what is left of it (its own files and its other children), and when that is still over the
+    # limit it is listed itself, in place of its listed children (verifier, round 1: 300 MB directly in exports/
+    # beside 110 MB in exports/sub/ left the 300 MB in).
+    over = sorted((d for d in tracked_dirs if sizes.get(d, 0) > folder_max and d not in includes),
+                  key=lambda d: -d.count("/"))
+    listed = []
+    for d in over:
+        inside = [c for c in listed if c.startswith(d + "/")]
+        if sizes[d] - sum(sizes[c] for c in inside) > folder_max:
+            listed = [c for c in listed if c not in inside] + [d]
+    for d in listed:
+        undecided.append({"path": d + "/", "bytes": sizes[d], "rule": f"G: a folder over {folder_max / mb:g} MB"})
+    meant = []   # (rel, is_folder): the paths the rules mean to leave out, for the neighbour report (round 9)
+
+    def add_path(rel, kind, why):
+        for form in entry_forms(rel):
+            add(link_entry(form) if kind == "link" else path_entry(form, kind in (True, "dir")), why)
+        meant.append((rel.rstrip("/"), kind in (True, "dir", "link")))
+
+    for rel, is_dir, why in per_path:
+        add_path(rel, is_dir, why)
+    # Rule B's own entries, unconditional (round 6: a pattern Python matched made the walk above skip a path that
+    # LiveSync's JavaScript does not match). Every path git's allow-list does not hold gets its entry here, whatever
+    # else covers it; duplicate cover is harmless. must_cover lists the file paths the finished list must match.
+    must_cover = []
+    if allowed is not None:
+        for rel, kind in rule_b_paths(vault_path, listed_path, includes):
+            why = {"link": "B: a symbolic link git does not list", "dir": "B: git does not list it as tracked or not ignored",
+                   "file": "B: git does not list it as tracked or not ignored"}[kind]
+            add_path(rel, kind, why)
+            must_cover += covered_files(vault_path, rel, kind)
+    for item in sorted(undecided, key=lambda u: u["path"]):
+        add_path(item["path"].rstrip("/"), item["path"].endswith("/"), item["rule"])
+    # The files meant to sync, for the neighbour report: what git lists (tracked, or untracked and not ignored); in a
+    # vault without git, every ordinary note, Base and canvas. Those no rule means to leave out are the ones an entry
+    # must not catch by accident (round 9).
+    if git_listed is not None:
+        candidates = [p for p in git_listed if os.path.lexists(os.path.join(vault_path, p))]
+    else:
+        candidates = []
+        for dirpath, dirnames, filenames in os.walk(vault_path, followlinks=False):
+            rel_dir = os.path.relpath(dirpath, vault_path)
+            dirnames[:] = [d for d in dirnames if d != ".git" and not (rel_dir == "." and d in WALK_PRUNE)]
+            for n in filenames:
+                if _ext(n) in ("md", "base", "canvas"):
+                    candidates.append(n if rel_dir == "." else f"{rel_dir}/{n}")
+    meant_files = {r for r, folder in meant if not folder}
+    meant_folders = [r for r, folder in meant if folder]
+
+    def is_meant(path):
+        return (path in meant_files or by_pattern(path, False)
+                or any(path.startswith(f + "/") for f in meant_folders))
+
+    should_sync = sorted(p for p in candidates if not is_meant(p))
+    return {"entries": entries, "reasons": reasons, "undecided": sorted(undecided, key=lambda u: u["path"]),
+            "refused": refused, "includes": [], "include_pending": include_pending, "must_cover": must_cover,
+            "should_sync": should_sync}
+
+
+def python_pattern(pattern):
+    """A pattern for Python's own uses (pruning a walk, rule E's protection), never for deciding that a path is
+    covered: case-insensitive like LiveSync's (flag i), with every unescaped `$` outside a character class read as
+    the very end (\\Z), since Python's `$` also matches before a final line feed and JavaScript's does not."""
+    import re
+    out, i, in_class = [], 0, False
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            out.append(pattern[i:i + 2])
+            i += 2
+            continue
+        if in_class:
+            in_class = c != "]"
+        elif c == "[":
+            in_class = True
+        elif c == "$":
+            out.append("\\Z")
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return re.compile("".join(out), re.IGNORECASE)
+
+
+def rule_b_paths(vault_path, listed_path, includes=()):
+    """Rule B's own walk (round 6): every path on disk git's allow-list does not hold, as (rel, kind), kind file,
+    dir (nothing beneath it is listed) or link. Prunes nothing for any other rule's sake; skips only `.git`, the
+    `.obsidian` folder at the top (the settings omit list's), never follows a link, and leaves John's confirmed
+    includes alone."""
+    found = []
+    includes = set(includes)
+
+    def included(rel):
+        return any(rel == p or rel.startswith(p + "/") for p in includes)
+
+    for dirpath, dirnames, filenames in os.walk(vault_path, followlinks=False):
+        rel_dir = os.path.relpath(dirpath, vault_path)
+        rel_dir = "" if rel_dir == "." else rel_dir
+        keep = []
+        for d in sorted(dirnames):
+            rel = f"{rel_dir}/{d}" if rel_dir else d
+            full = os.path.join(dirpath, d)
+            if (not rel_dir and d in WALK_PRUNE) or d == ".git" or included(rel):
+                continue
+            if os.path.islink(full):
+                if not listed_path(rel):
+                    found.append((rel, "link"))
+                continue
+            if not listed_path(rel, folder=True):
+                if _has_files(full):
+                    found.append((rel, "dir"))
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        for name in sorted(filenames):
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if name == ".git" or included(rel):
+                continue
+            if not listed_path(rel):
+                found.append((rel, "link" if os.path.islink(os.path.join(dirpath, name)) else "file"))
+    return found
+
+
+def covered_files(vault_path, rel, kind, limit=200):
+    """The file paths LiveSync would test for one of rule B's paths: the file itself; for a folder, every file and
+    link beneath it; for a link, its name and, when it leads to a folder, the names one level beneath it."""
+    full = os.path.join(vault_path, rel)
+    if kind == "file":
+        return [rel]
+    if kind == "link":
+        out = [rel]
+        if os.path.isdir(full):
+            try:
+                out += [f"{rel}/{n}" for n in sorted(os.listdir(full))[:limit]]
+            except OSError:
+                pass
+        return out
+    out = []
+    for dirpath, dirnames, filenames in os.walk(full, followlinks=False):
+        sub = os.path.relpath(dirpath, vault_path)
+        out += [f"{sub}/{n}" for n in filenames]
+        out += [f"{sub}/{d}" for d in dirnames if os.path.islink(os.path.join(dirpath, d))]
+    return out
+
+
+# LiveSync 1.0.50, main.js, read on 2026-12-10 (1.0.54 identical in these lines; its caller adds one condition that
+# does not touch the ignore list). Quoted as minified:
+#   function parseCustomRegExpList(_,ee,ne){const ie=null!=ne?ne:",",re=`${null!=_?_:""}`,
+#       se=re.replace(/\n| /g,"").split(ie).filter(_=>_);return se.map(_=>new CustomRegExp(_,ee))}
+#   function parseCustomRegExp(_){return _.startsWith("!!")?[!0,_.slice(2)]:[!1,_]}
+#   CustomRegExp=class{constructor(_,ee){...const[ne,ie]=parseCustomRegExp(_);this.pattern=ie;
+#       this.regexp=new RegExp(ie,ee);this.negate=ne}test(_){return this.negate?!this.regexp.test(_):this.regexp.test(_)}}
+#   function getFileRegExp(_,ee){const ne=_.handleFilenameCaseSensitive?"":"i"; ... return parseCustomRegExpList(ie,ne,"|[]|")}
+#   function isTargetFile(_,ee){...re=ie?ee.substring(ICHeader.length):ee; ...
+#       if(ne.syncIgnoreRegEx){const _=getFileRegExp(ne,"syncIgnoreRegEx");if(_.some(_=>_.test(re)))return!1}return!0}
+# So: the whole list loses every line feed and space, is split on |[]|, empty pieces dropped; a piece starting !! is
+# inverted; each is new RegExp(piece, flags) with flags "i" unless handleFilenameCaseSensitive (default false); it is
+# tested against the vault path (an internal file's path with its "i:" header removed: hidden files obey the list
+# too); an invalid piece throws. The model below follows those lines one for one.
+LIVESYNC_MODEL_JS = r"""
+function parseCustomRegExp(p) { return p.startsWith("!!") ? [true, p.slice(2)] : [false, p]; }
+class CustomRegExp {
+  constructor(p, flags) { const [neg, pattern] = parseCustomRegExp(p); this.pattern = pattern; this.regexp = new RegExp(pattern, flags); this.negate = neg; }
+  test(path) { return this.negate ? !this.regexp.test(path) : this.regexp.test(path); }
+}
+function parseCustomRegExpList(list, flags, delimiter) {
+  return `${list ?? ""}`.replace(/\n| /g, "").split(delimiter).filter(x => x).map(x => new CustomRegExp(x, flags));
+}
+"""
+
+# Obsidian 1.16.1, obsidian.asar, read on 2026-12-10: the vault hands LiveSync paths through normalizePath, which is
+#   function xe(o){return Oc(pa(o)).normalize("NFC")}
+#   function pa(o){return o=o.replace(/([\\/])+/g,"/").replace(/(^\/+|\/+$)/g,""),o===""&&(o="/"),o}
+#   var B0e=/\u00A0|\u202F/g;function Oc(o){return o.replace(B0e," ")}
+# (slashes and backslashes collapse to one /, leading and trailing slashes go, U+00A0 and U+202F become a space, then
+# NFC; no other trimming). The model below follows it, and the final check judges both the disk form and this form.
+OBSIDIAN_NORMALIZE_JS = r"""
+function obsidianNormalizePath(o) {
+  o = o.replace(/([\\/])+/g, "/").replace(/(^\/+|\/+$)/g, "");
+  if (o === "") o = "/";
+  return o.replace(/\u00A0|\u202F/g, " ").normalize("NFC");
+}
+"""
+
+LIVESYNC_CHECK_JS = LIVESYNC_MODEL_JS + OBSIDIAN_NORMALIZE_JS + r"""
+let data = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', chunk => { data += chunk; });
+process.stdin.on('end', () => {
+  const { list, flags, paths, neighbours } = JSON.parse(data);
+  let compiled;
+  try { compiled = parseCustomRegExpList(list, flags, "|[]|"); }
+  catch (e) { process.stdout.write(JSON.stringify({ error: e.message })); return; }
+  const inverted = compiled.filter(r => r.negate).map(r => "!!" + r.pattern);
+  const missed = [];
+  for (const path of paths) {
+    for (const form of [path, obsidianNormalizePath(path)]) {
+      if (!compiled.some(r => r.test(form))) { missed.push(form === path ? path : path + "  (as Obsidian names it: " + form + ")"); break; }
+    }
+  }
+  const caught = [];
+  for (const path of neighbours || []) {
+    for (const r of compiled) {
+      if (r.test(path) || r.test(obsidianNormalizePath(path))) { caught.push([path, r.pattern]); break; }
+    }
+  }
+  process.stdout.write(JSON.stringify({ missed, inverted, caught }));
+});
+"""
+
+
+def livesync_gaps(joined, paths, case_sensitive=False, neighbours=(), caught=None):
+    """The final check (round 6): the paths of `paths` that the finished list does not match, tested the way LiveSync
+    tests them: the list split on its separator, each pattern a JavaScript RegExp with flag i, against each file path,
+    by node. Patterns and paths go in as JSON on stdin, never through a shell. No node: Stop; Python's engine is never
+    the fallback."""
+    pieces = joined.replace("\n", "").replace(" ", "").split(LIVESYNC_SEPARATOR)
+    if not paths and not neighbours and not any(p.startswith("!!") for p in pieces):
+        return []
+    node = shutil.which("node")
+    if not node:
+        if paths:
+            raise Stop("node is not installed: the finished left-out list cannot be checked the way LiveSync reads it, "
+                       "so nothing is written")
+        inverted = [p for p in pieces if p.startswith("!!")]
+        if inverted:
+            raise Stop(f"the finished list holds an inverted pattern as LiveSync reads it ({inverted[0][:120]!r}), which "
+                       "would leave out every path the rest does not match; setup never writes one, so nothing is written")
+        if caught is not None:
+            caught.append(None)   # the neighbour report could not run: said so in the printout, never a stop
+        return []
+    payload = json.dumps({"list": joined, "flags": "" if case_sensitive else "i", "paths": paths,
+                          "neighbours": list(neighbours)}, ensure_ascii=True)
+    try:
+        out = subprocess.run([node, "-e", LIVESYNC_CHECK_JS], input=payload, capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Stop(f"node could not check the finished list ({e.__class__.__name__}): nothing is written")
+    if out.returncode:
+        raise Stop(f"node failed checking the finished list (exit {out.returncode}: {(out.stderr or out.stdout).strip()[:160]}): "
+                   "nothing is written")
+    try:
+        answer = json.loads(out.stdout)
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict) or (not answer.get("error") and not isinstance(answer.get("missed"), list)):
+        raise Stop(f"node gave no usable answer on the finished list ({out.stdout.strip()[:80]!r}): nothing is written")
+    if answer.get("error"):
+        raise Stop(f"LiveSync could not read the finished list ({str(answer['error'])[:200]}): nothing is written")
+    if answer.get("inverted"):
+        raise Stop(f"the finished list holds an inverted pattern as LiveSync reads it ({answer['inverted'][0][:120]!r}), which "
+                   "would leave out every path the rest does not match; setup never writes one, so nothing is written")
+    if caught is not None:
+        caught.extend(answer.get("caught") or [])
+    return answer["missed"]
+
+
+def _has_files(folder):
+    """True when anything LiveSync could send is beneath the folder: a file, or a symbolic link (a link to a folder
+    is listed among folders and would otherwise look like nothing; round 5)."""
+    for dirpath, dirnames, filenames in os.walk(folder, followlinks=False):
+        if filenames or any(os.path.islink(os.path.join(dirpath, d)) for d in dirnames):
+            return True
+    return False
+
+
+def _tree_bytes(folder):
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(folder, followlinks=False):
+        for name in filenames:
+            try:
+                total += os.lstat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def merge_left_out(previous, from_plugin, computed, retired, includes):
+    """The one-way rule (D2 section 3; the lead designer's decision of 2026-12-10, watch.md): start from the list
+    last written (or, on a vault with none, the plugin's current list), keep every entry, add the computed ones,
+    and drop only (a) entries the defaults file retires, matched exactly as whole entries, and (b) the entry of a
+    path John confirmed for inclusion. Returns (final, kept_from_plugin, added, dropped)."""
+    retired = set(retired or [])
+    # Include is not built in this cycle (round 11): `includes` is accepted and never removes an entry.
+    final, dropped = [], []
+    for entry in previous:
+        if entry in retired:
+            dropped.append(entry)
+        elif entry not in final:
+            final.append(entry)
+    added = [e for e in computed if e not in final]
+    final += added
+    kept = [e for e in final if e not in computed] if from_plugin else []
+    return final, kept, added, dropped
+
+
+def settings_omit_list(vault_path, rules, current):
+    """Section 4's settings omit list (LiveSync's syncInternalFilesIgnorePatterns): the usual entries, the
+    per-device ones, the plugins never sent to a phone or tablet (and any whose manifest says desktop only), and
+    every plugin's data.json except the allow-listed ones. One way, like the left-out list: current entries stay."""
+    s = rules.get("settings") or {}
+    computed = list(s.get("usual") or []) + list(s.get("per_device") or [])
+    mobile = list(s.get("never_on_mobile") or [])
+    for manifest_path in sorted(glob.glob(os.path.join(vault_path, ".obsidian", "plugins", "*", "manifest.json"))):
+        try:
+            with open(manifest_path, encoding="utf-8") as f:
+                m = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if m.get("isDesktopOnly") and m.get("id") and m["id"] not in mobile:
+            mobile.append(m["id"])
+    computed += [f"\\/plugins\\/{_escape(pid)}\\/" for pid in mobile]
+    allow = [_escape(pid) for pid in s.get("settings_allow_list") or []]
+    computed.append("\\/plugins\\/" + (f"(?!(?:{'|'.join(allow)})\\/)" if allow else "") + "[^\\/]+\\/data\\.json$")
+    final = [e.strip() for e in (current or "").split(",") if e.strip()]
+    added = [e for e in computed if e not in final]
+    return final + added, added
+
+
+# ---- LiveSync, read from its file and written through its own settings call
+
+def livesync_state(vault_path):
+    """(installed version or None, settings dict from its data.json or None). Reads only."""
+    folder = os.path.join(vault_path, ".obsidian", "plugins", LIVESYNC)
+    try:
+        with open(os.path.join(folder, "manifest.json"), encoding="utf-8") as f:
+            version = json.load(f).get("version")
+    except (OSError, ValueError):
+        return None, None
+    try:
+        with open(os.path.join(folder, "data.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    return version, data
+
+
+def livesync_write(vault, settings):
+    """Write LiveSync settings through its own settings service, as the join scripts do. Nothing else: no push,
+    no fetch, no rebuild."""
+    # UNDOCUMENTED-API(livesync-settings): `app.plugins.plugins['obsidian-livesync'].core._services._setting`'s
+    # applyPartial(partial) and saveSettingData(), as admin-technical's enrol-mac.py has used since 2026-11-15
+    # (LiveSync 1.0.50). Breaks as: 'NO applyPartial', or data.json unchanged after the call (read back by the
+    # caller). Fallback: Settings -> Self-hosted LiveSync -> Selector, the ignore patterns, by hand.
+    code = ("(async()=>{const p=app.plugins.plugins[%s]; if(!p||!p.core) return 'NOT LOADED';"
+            " const st=p.core._services&&p.core._services._setting;"
+            " if(!st||typeof st.applyPartial!=='function'||typeof st.saveSettingData!=='function') return 'NO applyPartial';"
+            " await st.applyPartial(%s); await st.saveSettingData(); return 'OK'})()") % (json.dumps(LIVESYNC), json.dumps(settings))
+    return cli_eval(code, vault)
+
+
+def front_vault_name(vault):
+    """The name of the vault in Obsidian's front window (eval runs there whatever vault= says)."""
+    out = cli("eval", "code=app.vault.getName()", vault=vault)
+    return out[3:].strip() if out.startswith("=> ") else out.strip()
+
+
+def window_open(path):
+    """True when Obsidian's own list marks this vault's window open (read only, obsidian.json)."""
+    try:
+        with open(OBSIDIAN_JSON) as f:
+            entries = json.load(f).get("vaults", {}).values()
+    except (OSError, ValueError):
+        return False
+    return any(os.path.realpath(e.get("path", "")) == os.path.realpath(path) and e.get("open") for e in entries)
+
+
+def community_enabled_on_disk(vault_path):
+    try:
+        with open(os.path.join(vault_path, ".obsidian", "community-plugins.json"), encoding="utf-8") as f:
+            return set(json.load(f))
+    except (OSError, ValueError):
+        return set()
+
+
+# ---- the verb
+
+def _fmt_bytes(n):
+    return "size unknown" if n is None else f"{n / (1024 * 1024):.1f} MB"
+
+
+def undecided_line(item):
+    return f"{item['path']} | {_fmt_bytes(item['bytes'])} | {item['rule']}"
+
+
+def run_setup(path, args):
+    """The stages, under the vault's lock. Returns the exit code."""
+    out = []      # report lines
+    changes = []  # what this run changed in the vault or in Obsidian
+    handoffs = []
+    path = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    if args.git_root:
+        path = os.path.realpath(git_root(path))
+    name = os.path.basename(path)
+    if not os.path.isdir(path):
+        print(f"setup {short(path)}: stopped: not a folder")
+        return SETUP_STOP
+    folder = records_dir()
+    line = None
+    with VaultLock(path, "setup"):
+        rec = VaultRecord(folder, path)
+        block = rec.block
+        stages = block.setdefault("stages", {})
+
+        def mark(stage, state):
+            stages[stage] = state
+            rec.set("setup_state", f"{stage}: {state}")
+            rec.save()
+
+        def stop(stage, reason):
+            stages[stage] = f"stopped: {reason}"
+            rec.set("setup_state", f"stopped at {stage}: {reason}")
+            rec.log(f"setup stopped at {stage}: {reason}")
+            rec.save()
+            line = rec.commit(f"obsidian-vault-setup setup: {name} stopped at {stage}")
+            print(f"setup {short(path)}: STOPPED at {stage}: {reason}")
+            if line:
+                print(f"  {line}")
+            if not rec.exists:
+                print(f"  (no record for this vault{'' if folder else ' and no records folder'}: would have recorded "
+                      f"setup_state: stopped at {stage}: {reason})")
+            return SETUP_STOP
+
+        try:
+            # Before stage 1: the policy of the record, another sync engine.
+            policy = rec.fm.get("policy")
+            if policy in STOP_POLICIES:
+                return stop("1-vault", f"the record's policy is {policy}: setup does not touch this vault")
+            manifest = load_manifest()
+            rules = manifest.get("sync_filter")
+            if not isinstance(rules, dict):
+                return stop("1-vault", f"the defaults file {short(MANIFEST)} has no sync_filter: the left-out rules are not known")
+            engines = community_enabled_on_disk(path) & set(rules.get("other_engines") or [])
+            if engines:
+                return stop("1-vault", f"another sync engine is switched on: {', '.join(sorted(engines))}")
+            choices, raw_choices = read_vault_file(path)   # refused early: nothing is set up from a bad file
+
+            # Stage 1: vault.
+            mark("1-vault", "started")
+            if not obsidian_running():
+                if not args.launch:
+                    return stop("1-vault", "Obsidian is not running (pass --launch to start it)")
+                subprocess.run(["open", "-a", "Obsidian"])
+                if not wait_for_cli():
+                    return stop("1-vault", "Obsidian did not answer within 40 s")
+            print_preflight(path)
+            vaults = registered_vaults()
+            others = vaults.get(name, set()) - {path}
+            if others:
+                return stop("1-vault", f"the vault name {name!r} also points at {', '.join(map(short, others))}")
+            if path not in vaults.get(name, set()):
+                error = register_vault(path, name)
+                if error:
+                    return stop("1-vault", error)
+                changes.append(f"registered {short(path)} as vault {name!r}")
+            elif not window_open(path) or front_vault_name(name) != name:
+                if not args.open:
+                    return stop("1-vault", "the vault's window is not open and in front; open it, or pass --open "
+                                           "(setup leaves windows as it finds them)")
+                subprocess.run(["open", "-a", "Obsidian", path])
+                deadline = time.time() + 30
+                while time.time() < deadline and front_vault_name(name) != name:
+                    time.sleep(1)
+                if front_vault_name(name) != name:
+                    return stop("1-vault", "the vault's window did not come to the front within 30 s")
+                out.append("opened the vault's window (--open)")
+            mark("1-vault", "done")
+
+            # Stage 2: defaults, under the last-written rule.
+            mark("2-defaults", "started")
+
+            def persist():
+                block.update(lw.state())
+                rec.save()
+
+            lw = LastWritten(path, block, adopt=args.adopt_defaults, persist=persist)
+            profile = default_profile_for(path, args.profile, manifest)
+            result = {}
+            try:
+                status = setup(path, profile, [], register=False, roster=True, lastwritten=lw, result=result)
+            except SystemExit as e:
+                block.update(lw.state())
+                return stop("2-defaults", str(e.code))
+            block.update(lw.state())
+            changes += result.get("report", [])
+            handoffs += result.get("handoffs", [])
+            for status_text, key, value in lw.events:
+                if status_text.startswith("kept"):
+                    rec.log(f"kept: set by hand: {key} = {json.dumps(value)} (the default is not written over it)")
+                    out.append(f"kept: set by hand: {key} = {json.dumps(value)}")
+                elif status_text == "adopted":
+                    out.append(f"adopted: {key} already holds the default")
+                else:
+                    changes.append(f"{status_text}: {key} = {json.dumps(value)}")
+            mark("2-defaults", "done" if not status else "done with hand-offs")
+
+            # Stage 3: the left-out lists.
+            mark("3-left-out", "started")
+            # The vault's own file is the one home of its extra entries (D2 section 3). Any entry on the record's
+            # filter_extra, on the first run or added later, moves into it: an addition only (round 10).
+            record_extra = rec.fm.get("filter_extra") if rec.exists else None
+            if isinstance(record_extra, str):
+                record_extra = [record_extra]        # one entry, never its letters (round 11)
+            elif record_extra is not None and not isinstance(record_extra, list):
+                return stop("3-left-out", f"the record's filter_extra is a {type(record_extra).__name__}, not a list "
+                                          "of patterns: nothing is folded or written from it")
+            if record_extra and not all(isinstance(e, str) for e in record_extra):
+                return stop("3-left-out", "the record's filter_extra holds something that is not a pattern")
+            if rec.exists and record_extra:
+                incoming = [e for e in record_extra if e not in (choices.get("extra") or [])]
+                if incoming:
+                    new_choices = dict(choices, extra=list(choices.get("extra") or []) + incoming)
+                    raw_choices = write_vault_file(path, raw_choices, new_choices)
+                    choices = new_choices
+                    rec.log(f"filter_extra {json.dumps(incoming)} moved into {VAULT_FILE} "
+                            "(left uncommitted for the vault's own project)")
+                    changes.append(f"moved the record's filter_extra {json.dumps(incoming)} into {VAULT_FILE} "
+                                   "(uncommitted in the vault's home)")
+                rec.set("filter_extra", [])
+                block.setdefault("filter_extra_folded", stamp())
+            if raw_choices is not None:
+                import hashlib
+                digest = hashlib.sha256(raw_choices.encode()).hexdigest()
+                if (block.get("vault_file") or {}).get("sha256") != digest:
+                    block["vault_file"] = {"sha256": digest, "seen": stamp(), "content": raw_choices}
+            elif block.get("vault_file"):
+                out.append(f"{VAULT_FILE} is missing; the record keeps its last-seen copy "
+                           f"(seen {block['vault_file'].get('seen')}); missing means no choices, never include")
+            confirmed = [c.get("path") for c in block.get("filter_confirmed") or []
+                         if isinstance(c, dict) and c.get("decision") == "include" and c.get("who") and c.get("when")]
+            code_include = rec.fm.get("filter_code") == "include" or (
+                choices.get("code") == "include" and "(code)" in confirmed)
+            if choices.get("code") == "include" and not code_include:
+                out.append(f"{VAULT_FILE} says code: include, which is not confirmed on the record: code stays left out")
+            computed = compute_left_out(path, rules, choices, code_include=code_include, confirmed_includes=confirmed)
+            for p, why in computed["refused"]:
+                out.append(f"include {p}: {why}")
+            pending = computed["include_pending"]
+            for p in pending:
+                out.append(f"include not built yet: {p} stays left out")
+            if pending != list(rec.fm.get("filter_include_pending") or []) and (pending or rec.fm.get("filter_include_pending")):
+                rec.set("filter_include_pending", pending)
+            version, ls = livesync_state(path)
+            current_list = (ls or {}).get("syncIgnoreRegEx") or ""
+            # The one-way base (D2 section 3; the lead designer's decisions of 2026-12-10, rounds 1 and 2): what the
+            # tool wrote, what it recorded for the join on a vault without LiveSync, and every entry in LiveSync's own
+            # list, on every run. Only retired entries and John's confirmed Include leave it.
+            ours = list(block.get("filter_written") or []) + list((block.get("filter_pending") or {}).get("left_out") or [])
+            in_plugin = [e for e in current_list.split(LIVESYNC_SEPARATOR) if e]
+            previous = list(dict.fromkeys(ours + in_plugin))
+            final, _kept, added, dropped = merge_left_out(previous, False, computed["entries"],
+                                                          rules.get("retired"), computed["includes"])
+            # The final check (round 6): every path git keeps out must be matched by the finished list the way
+            # LiveSync's JavaScript matches it, before the list is written anywhere (LiveSync or the record).
+            caught = []
+            gaps = livesync_gaps(LIVESYNC_SEPARATOR.join(final), computed["must_cover"],
+                                 case_sensitive=bool((ls or {}).get("handleFilenameCaseSensitive")),
+                                 neighbours=computed["should_sync"], caught=caught)
+            if gaps:
+                shown = ", ".join(json.dumps(g) for g in gaps[:5]) + (f" and {len(gaps) - 5} more" if len(gaps) > 5 else "")
+                return stop("3-left-out", f"the finished list would not keep out {len(gaps)} path(s) git keeps out, as "
+                                          f"LiveSync reads it: {shown}; nothing is written")
+            from_plugin = [e for e in in_plugin if e in final and e not in ours and e not in computed["entries"]]
+            kept = list(dict.fromkeys(list(rec.fm.get("filter_kept") or []) + from_plugin))
+            settings_current = ", ".join(dict.fromkeys(
+                [e.strip() for e in ((ls or {}).get("syncInternalFilesIgnorePatterns") or "").split(",") if e.strip()]
+                + list(block.get("settings_omit_written") or [])
+                + list((block.get("filter_pending") or {}).get("settings_omit") or [])))
+            settings_final, settings_added = settings_omit_list(path, rules, settings_current)
+            rec.set("filter_undecided", [undecided_line(u) for u in computed["undecided"]])
+            # Neighbours (round 9): every file meant to sync that the finished list catches, recomputed on every run
+            # from the list as written (kept entries and extra patterns included). Reported, never a stop.
+            if None in caught:
+                # Not computed this run: the record keeps the last computed report (round 10), and says so.
+                neighbour_lines = list(rec.fm.get("filter_also_left_out") or [])
+                out.append("neighbours not recomputed: node is not installed (the report of files a left-out entry also "
+                           "catches needs it); the record keeps the last computed report"
+                           + (f" ({len(neighbour_lines)} line(s))" if neighbour_lines else ""))
+            else:
+                neighbour_lines = sorted(dict.fromkeys(f"{path} | {entry}" for path, entry in caught))
+                if neighbour_lines != list(rec.fm.get("filter_also_left_out") or []):
+                    rec.set("filter_also_left_out", neighbour_lines)
+            for line_text in neighbour_lines:
+                out.append(f"also left out, though no rule meant it: {line_text}")
+            if kept != list(rec.fm.get("filter_kept") or []):
+                rec.set("filter_kept", kept)
+            if from_plugin:
+                rec.log(f"kept from the plugin's list (not written by setup): {json.dumps(from_plugin)}")
+            stripped = [e for e in final if e not in computed["entries"] and (" " in e or "\n" in e)]
+            new_stripped = [e for e in stripped if e not in (rec.fm.get("filter_kept_stripped") or [])]
+            if new_stripped:
+                rec.set("filter_kept_stripped", list(dict.fromkeys(list(rec.fm.get("filter_kept_stripped") or []) + new_stripped)))
+                for e in new_stripped:
+                    rec.log(f"kept: LiveSync reads this without its spaces: {json.dumps(e)}")
+            for e in stripped:
+                out.append(f"kept: LiveSync reads this without its spaces: {json.dumps(e)}")
+            if dropped:
+                rec.set("filter_dropped", list(dict.fromkeys(list(rec.fm.get("filter_dropped") or []) + dropped)))
+                rec.log(f"dropped from the left-out list: {json.dumps(dropped)}")
+            joined = LIVESYNC_SEPARATOR.join(final)
+            settings_joined = ", ".join(settings_final)
+            if version is None:
+                out.append("LiveSync is not in this vault: the lists are computed and recorded, and the join writes them (stage 4)")
+                block["filter_pending"] = {"left_out": final, "settings_omit": settings_final}
+            elif version not in [str(v) for v in rules.get("livesync_known") or []]:
+                return stop("3-left-out", f"LiveSync {version} is a version setup has not driven "
+                                          f"(known: {', '.join(map(str, rules.get('livesync_known') or [])) or 'none'})")
+            elif LIVESYNC not in community_enabled_on_disk(path):
+                return stop("3-left-out", "LiveSync is installed but switched off here; setup never switches it on")
+            elif joined != current_list or settings_joined != ((ls or {}).get("syncInternalFilesIgnorePatterns") or ""):
+                reply = livesync_write(name, {"syncIgnoreRegEx": joined, "syncInternalFilesIgnorePatterns": settings_joined})
+                if not reply.startswith("OK"):
+                    return stop("3-left-out", f"LiveSync's settings call answered {reply or 'nothing'!r}")
+                for _ in range(10):
+                    _v, ls_after = livesync_state(path)
+                    if (ls_after or {}).get("syncIgnoreRegEx") == joined and (ls_after or {}).get("syncInternalFilesIgnorePatterns") == settings_joined:
+                        break
+                    time.sleep(0.5)
+                else:
+                    return stop("3-left-out", "LiveSync's file does not show the lists after the write")
+                block["filter_written"] = final
+                block["settings_omit_written"] = settings_final
+                block.pop("filter_pending", None)
+                changes.append(f"left-out list written: {len(final)} entries ({len(added)} added, {len(dropped)} dropped, "
+                               f"{len(kept)} kept from the plugin's list); settings omit list {len(settings_final)} entries")
+            else:
+                block["filter_written"] = final
+                block["settings_omit_written"] = settings_final
+            print(f"setup {short(path)}: left-out list ({len(final)} entries)")
+            for label, items in (("kept", [e for e in final if e not in added]), ("added", added), ("dropped", dropped)):
+                print(f"  {label} ({len(items)}):")
+                for e in items:
+                    print(f"    {e}    [{computed['reasons'].get(e, 'kept from the plugin list' if e in kept else 'written before')}]")
+            if computed["undecided"]:
+                print(f"  undecided, left out and listed on the record ({len(computed['undecided'])}):")
+                for u in computed["undecided"]:
+                    print(f"    {undecided_line(u)}")
+            if settings_added:
+                print(f"  settings omit list, added ({len(settings_added)}): " + ", ".join(settings_added))
+            mark("3-left-out", "done")
+
+            # Stage 4: the push. Not built in this version.
+            if not args.no_sync:
+                stages["4-sync"] = "not built"
+                return stop("4-sync", "the push to LiveSync is not built in this version; run with --no-sync")
+
+            # Stage 5: the record.
+            stages["4-sync"] = "skipped (--no-sync)"
+            if changes:
+                rec.set("setup_changed", stamp())
+                rec.log("setup --no-sync: " + "; ".join(changes)[:1500])
+            rec.set("setup_state", "set up (--no-sync)" + (" with hand-offs" if handoffs else ""))
+            stages["5-record"] = "done"
+            rec.save()
+            line = rec.commit(f"obsidian-vault-setup setup: {name}" + (" changed" if changes else " checked"))
+        except Stop as s:
+            return stop(next((k for k, v in stages.items() if v == "started"), "setup"), str(s))
+    for line_text in out:
+        print(f"  {line_text}")
+    for c in changes:
+        print(f"  changed: {c}")
+    for h in handoffs:
+        print(f"  HAND-OFF: {h}")
+    if line:
+        print(f"  {line}")
+    if not rec.exists:
+        print(f"  (no record for this vault{'' if folder else ' and no records folder'}: not recorded; it would hold "
+              f"filter_undecided {json.dumps(rec.fm.get('filter_undecided') or [])} and the Setup state block)")
+    print(f"setup {short(path)}: " + ("no change: the vault is set up as the defaults say" if not changes
+                                      else f"{len(changes)} change(s)") + (f"; {len(handoffs)} hand-off(s)" if handoffs else ""))
+    return 1 if handoffs else 0
+
+
+def cmd_setup(args):
+    code = run_setup(args.folder, args)
+    if args.notify:
+        folder = os.path.realpath(os.path.expanduser(args.folder))
+        folder = git_root(folder) if args.git_root else folder
+        notify(f"Set up vault {os.path.basename(folder)}"
+               + ("" if code == 0 else " (see the log)"))
+    return code
 
 
 def git_root(folder):
@@ -1166,11 +2932,20 @@ def main():
         if name == "apply":
             s.add_argument("--register", action="store_true")
             s.add_argument("--roster", action="store_true", help="also install every roster plugin, switched off")
+    st = sub.add_parser("setup", help="make a folder a proper vault: register, defaults, left-out lists, record (D2 loop 1; the push is not built yet: use --no-sync)")
+    st.add_argument("folder")
+    st.add_argument("--no-sync", action="store_true", help="stop after the left-out lists and the record (the only complete mode in this version)")
+    st.add_argument("--adopt-defaults", action="store_true", help="write the defaults over values set by hand")
+    st.add_argument("--profile", default=None, help="default: watchbill-system for a watchbill system's home, else core-only")
+    st.add_argument("--git-root", action="store_true", help="set up the git repository's root that holds the folder (the Finder button)")
+    st.add_argument("--open", action="store_true", help="open the vault's window, or bring it to the front, when it is not (otherwise setup stops)")
+    st.add_argument("--launch", action="store_true", help="start Obsidian if it is not running")
+    st.add_argument("--notify", action="store_true", help="macOS notification with the result")
     alias = {"obsidian-new-vault": "new", "obsidian-open-vault": "open"}.get(os.path.basename(sys.argv[0]))
     if alias and (len(sys.argv) < 2 or sys.argv[1] not in ("-h", "--help")):
         sys.argv.insert(1, alias)   # `obsidian-new-vault [folder]` == `obsidian-vault-setup new [folder]`
     args = parser.parse_args()
-    sys.exit({"scan": cmd_scan, "doctor": cmd_doctor, "init-config": cmd_init_config, "install-finder-button": cmd_install_finder_button, "url": cmd_url, "forget": cmd_forget, "open": cmd_open, "new": cmd_new, "plan": cmd_plan, "apply": cmd_apply}[args.command](args))
+    sys.exit({"scan": cmd_scan, "doctor": cmd_doctor, "init-config": cmd_init_config, "install-finder-button": cmd_install_finder_button, "url": cmd_url, "forget": cmd_forget, "open": cmd_open, "new": cmd_new, "plan": cmd_plan, "apply": cmd_apply, "setup": cmd_setup}[args.command](args))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,95 @@
+# A copy of the sync_filter key of ~/admin-technical/inventories/obsidian-plugins.yaml (2026-12-10), so the tests
+# need nothing outside this repository.
+sync_filter:
+  default:
+    code:
+    - (^|/)(src|lib|bin|build|dist|node_modules|vendor|\.venv|venv|__pycache__|target|\.build|\.next)/
+    tests:
+    - (^|/)(tests?|fixtures)/
+    renders:
+    - (^|/)(_renders|_revisions|_numbered)/
+    caches:
+    - (^|/)(\.pytest_cache|\.mypy_cache|\.ruff_cache|\.cache)/
+  large_file_mb: 20
+  by_type:
+  - \.(sqlite|sqlite3|db|db-wal|db-shm|duckdb|parquet|log|ips|pkg|o|a|so|dylib|pyc|class|jar|wasm)$
+  never:
+  - \.(md|base|canvas|pdf|mermaid|excalidraw|drawio|d2|puml|svg)$
+  image_extensions:
+  - png
+  - jpg
+  - jpeg
+  - gif
+  - webp
+  - heic
+  - heif
+  - tif
+  - tiff
+  - bmp
+  - avif
+  - dng
+  - cr2
+  - nef
+  - arw
+  - raf
+  - orf
+  media_extensions:
+  - mp4
+  - mov
+  - m4v
+  - webm
+  - mkv
+  - avi
+  - mp3
+  - m4a
+  - wav
+  - aiff
+  - flac
+  - ogg
+  - opus
+  undecided:
+    tracked_folder_mb: 100
+    image_mb: 5
+    media_mb: 20
+    photo_folder_min: 20
+    photo_extensions:
+    - jpg
+    - jpeg
+    - heic
+    - heif
+    - dng
+    - cr2
+    - nef
+    - arw
+    - raf
+    - orf
+    - tif
+    - tiff
+  retired:
+  - (^|/)dev-docs/(design-board|decisions|substantive)/
+  - (^|/)intake/
+  settings:
+    never_on_mobile:
+    - obsidian-git
+    - obsidian-shellcommands
+    - obsidian-livesync
+    - remotely-save
+    per_device:
+    - \/obsidian-livesync\/
+    - \/workspace(-mobile)?\.json$
+    - ^\.obsidian\/core-plugins\.json$
+    - ^\.obsidian\/appearance\.json$
+    - ^\.obsidian\/app\.json$
+    usual:
+    - \/node_modules\/
+    - \/\.git\/
+    settings_allow_list:
+    - track-changes
+  other_engines:
+  - remotely-save
+  - remotely-secure
+  - obsidian-sync-plugin
+  - fit
+  - syncthing-integration
+  livesync_known:
+  - 1.0.50
