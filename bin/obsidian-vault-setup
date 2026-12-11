@@ -1469,7 +1469,9 @@ def read_vault_file(vault_path):
         value = data.get(key) or []
         if not isinstance(value, list) or not all(_safe_rel(p) for p in value):
             raise Stop(f"{VAULT_FILE}: `{key}` must be a list of paths inside the vault (no leading /, no ..)")
-        lists[key] = [p.strip().strip("/") for p in value]
+        # Only slashes are trimmed: a name that begins or ends with a space, U+00A0 or U+202F keeps it (round 11;
+        # Python's strip() removed those and the shortened path matched nothing, so the file synced).
+        lists[key] = [p.strip("/") for p in value]
     return {"extra": extra, "code": code, "include": lists["include"], "leave_out": lists["leave_out"]}, raw
 
 
@@ -1781,13 +1783,12 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
         s = rel.rstrip("/") + ("/~" if is_dir else "")
         return any(p.search(s) for p in patterns)
 
-    confirmed = {p.strip("/") for p in confirmed_includes}
-    includes = {p for p in choices.get("include") or [] if p in confirmed}
-    refused = [(p, "include is not confirmed on the record: left out") for p in choices.get("include") or [] if p not in confirmed]
-    for p in sorted(includes):
-        full = os.path.join(vault_path, p)
-        if by_pattern(p, os.path.isdir(full)):
-            refused.append((p, "include cannot be honoured: a pattern of the list covers it"))
+    # Include is not built in this cycle (John's pick, 2026-12-11, "Take Include out of this build (Recommended)"):
+    # nothing is ever left in because of an include, confirmed or not; each include line is reported as pending.
+    # `confirmed_includes` is accepted and ignored until the dashboard cycle builds Include.
+    includes = set()
+    include_pending = [p for p in choices.get("include") or []]
+    refused = []
     leave_out = {p for p in choices.get("leave_out") or []}
 
     git_listed = git_allowed(vault_path)       # None: rule B has nothing to read
@@ -1952,15 +1953,12 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
     meant_folders = [r for r, folder in meant if folder]
 
     def is_meant(path):
-        # a path John included is never "meant": if any entry still catches it, it is reported (round 10)
-        if path in includes or any(path.startswith(i + "/") for i in includes):
-            return False
         return (path in meant_files or by_pattern(path, False)
                 or any(path.startswith(f + "/") for f in meant_folders))
 
     should_sync = sorted(p for p in candidates if not is_meant(p))
     return {"entries": entries, "reasons": reasons, "undecided": sorted(undecided, key=lambda u: u["path"]),
-            "refused": refused, "includes": sorted(includes), "must_cover": must_cover,
+            "refused": refused, "includes": [], "include_pending": include_pending, "must_cover": must_cover,
             "should_sync": should_sync}
 
 
@@ -2187,17 +2185,14 @@ def merge_left_out(previous, from_plugin, computed, retired, includes):
     and drop only (a) entries the defaults file retires, matched exactly as whole entries, and (b) the entry of a
     path John confirmed for inclusion. Returns (final, kept_from_plugin, added, dropped)."""
     retired = set(retired or [])
-    include_entries = set()
-    for p in includes:   # every form an entry was written for (round 10: a rewritten name has several)
-        for form in entry_forms(p):
-            include_entries |= {path_entry(form, True), path_entry(form, False), link_entry(form)}
+    # Include is not built in this cycle (round 11): `includes` is accepted and never removes an entry.
     final, dropped = [], []
     for entry in previous:
-        if entry in retired or entry in include_entries:
+        if entry in retired:
             dropped.append(entry)
         elif entry not in final:
             final.append(entry)
-    added = [e for e in computed if e not in final and e not in include_entries]
+    added = [e for e in computed if e not in final]
     final += added
     kept = [e for e in final if e not in computed] if from_plugin else []
     return final, kept, added, dropped
@@ -2407,8 +2402,16 @@ def run_setup(path, args):
             mark("3-left-out", "started")
             # The vault's own file is the one home of its extra entries (D2 section 3). Any entry on the record's
             # filter_extra, on the first run or added later, moves into it: an addition only (round 10).
-            if rec.exists and rec.fm.get("filter_extra"):
-                incoming = [e for e in rec.fm["filter_extra"] if e not in (choices.get("extra") or [])]
+            record_extra = rec.fm.get("filter_extra") if rec.exists else None
+            if isinstance(record_extra, str):
+                record_extra = [record_extra]        # one entry, never its letters (round 11)
+            elif record_extra is not None and not isinstance(record_extra, list):
+                return stop("3-left-out", f"the record's filter_extra is a {type(record_extra).__name__}, not a list "
+                                          "of patterns: nothing is folded or written from it")
+            if record_extra and not all(isinstance(e, str) for e in record_extra):
+                return stop("3-left-out", "the record's filter_extra holds something that is not a pattern")
+            if rec.exists and record_extra:
+                incoming = [e for e in record_extra if e not in (choices.get("extra") or [])]
                 if incoming:
                     new_choices = dict(choices, extra=list(choices.get("extra") or []) + incoming)
                     raw_choices = write_vault_file(path, raw_choices, new_choices)
@@ -2436,6 +2439,11 @@ def run_setup(path, args):
             computed = compute_left_out(path, rules, choices, code_include=code_include, confirmed_includes=confirmed)
             for p, why in computed["refused"]:
                 out.append(f"include {p}: {why}")
+            pending = computed["include_pending"]
+            for p in pending:
+                out.append(f"include not built yet: {p} stays left out")
+            if pending != list(rec.fm.get("filter_include_pending") or []) and (pending or rec.fm.get("filter_include_pending")):
+                rec.set("filter_include_pending", pending)
             version, ls = livesync_state(path)
             current_list = (ls or {}).get("syncIgnoreRegEx") or ""
             # The one-way base (D2 section 3; the lead designer's decisions of 2026-12-10, rounds 1 and 2): what the

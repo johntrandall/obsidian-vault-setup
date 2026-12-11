@@ -233,21 +233,13 @@ def test_rule_g_a_big_child_in_a_small_folder_leaves_out_the_child_only(tool, tm
     assert not left_out(r, "exports/f0.txt")
 
 
-def test_rule_g_a_path_john_confirmed_for_inclusion_is_neither_left_out_nor_listed(tool, tmp_path):
+def test_include_is_not_built_a_confirmed_include_stays_left_out_and_pending(tool, tmp_path):
+    """Round 11 (John's pick: Include out of this build): a confirmed include leaves nothing in; it is reported."""
     touch(tmp_path, "img/poster.png", 6 * MB)
     choices = {"extra": [], "code": None, "include": ["img/poster.png"], "leave_out": []}
     r = tool.compute_left_out(str(tmp_path), RULES, choices, confirmed_includes=["img/poster.png"])
-    assert "img/poster.png" not in undecided(r)
-    assert not left_out(r, "img/poster.png")
-
-
-def test_an_include_in_the_file_without_a_confirmed_decision_counts_for_nothing(tool, tmp_path):
-    touch(tmp_path, "img/poster.png", 6 * MB)
-    choices = {"extra": [], "code": None, "include": ["img/poster.png"], "leave_out": []}
-    r = tool.compute_left_out(str(tmp_path), RULES, choices, confirmed_includes=[])
-    assert left_out(r, "img/poster.png")
-    assert ("img/poster.png", "include is not confirmed on the record: left out") in r["refused"]
-
+    assert left_out(r, "img/poster.png") and "img/poster.png" in undecided(r)
+    assert r["include_pending"] == ["img/poster.png"]
 
 # ---- the one-way rule
 
@@ -271,11 +263,10 @@ def test_one_way_only_retired_entries_matched_exactly_are_dropped(tool):
     assert final == [near]
 
 
-def test_one_way_a_confirmed_include_removes_its_own_entry(tool):
+def test_one_way_an_include_never_removes_an_entry(tool):
     entry = tool.path_entry("photos/closet", True)
     final, _kept, _added, dropped = tool.merge_left_out([entry, "^a\\/"], False, ["^a\\/"], [], ["photos/closet"])
-    assert entry not in final and dropped == [entry]
-
+    assert entry in final and dropped == []
 
 def test_one_way_a_shrunk_folder_is_not_uploaded(tool, tmp_path):
     """The case the council named: a folder under the limit on a later run stays left out."""

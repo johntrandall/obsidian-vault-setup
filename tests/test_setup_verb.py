@@ -1197,60 +1197,107 @@ def confirm_include(tool, env, home, rel):
 
 
 @pytest.mark.parametrize("name", ["talk notes.mp4", "talk notes.mp4"])
-def test_round10_a_confirmed_include_of_a_rewritten_name_drops_every_form(tool, env, app, capsys, name):
-    """A tracked 21 MB media file (rule G) with a name Obsidian rewrites: after John's include no form stays."""
+def test_round11_a_confirmed_include_stays_left_out_and_is_reported(tool, env, app, capsys, name):
+    """Include is not built in this cycle (John, 2026-12-11): the path stays left out in both forms, and the run
+    prints and records it as pending."""
     path = repo_livesync_vault(tool, env, app)
     with open(os.path.join(path, name), "wb") as f:
         f.truncate(21 * 1024 * 1024)
     git(path, "add", name)
     run(tool, path, capsys)
-    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
-    assert js_misses(joined, [name], tool) == []                      # left out and listed, before the include
     confirm_include(tool, env, path, name)
     code, out = run(tool, path, capsys)
     assert code == 0, out
     joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
-    assert js_misses(joined, [name], tool) == [name]                  # syncs now
-    obsidian = tool.obsidian_name(name)
-    assert js_misses(joined, [obsidian], tool) == [obsidian]          # and no entry is left for Obsidian's form
+    assert js_misses(joined, [name, tool.obsidian_name(name)], tool) == []
+    assert f"include not built yet: {name} stays left out" in out
     fm, _block, _ = record_of(tool, env, path)
-    assert not fm.get("filter_also_left_out")
+    assert fm["filter_include_pending"] == [name]
 
 
-def test_round10_a_confirmed_include_of_a_folder_with_a_rewritten_name_drops_every_form(tool, env, app, capsys):
-    path = repo_livesync_vault(tool, env, app)
-    folder = "Old Exports"
-    os.makedirs(os.path.join(path, folder))
-    for i in range(12):
-        with open(os.path.join(path, folder, f"e{i}.txt"), "wb") as f:
-            f.truncate(10 * 1024 * 1024)
-    git(path, "add", folder)
+LEAK_CASES = {
+    # the verifier's round-10 cases: each ends with every left-out path still left out
+    "B": dict(files={"a b.mov": 21, "a b.mov": 1}, include="a b.mov", vault_file="leave_out: ['a b.mov']",
+              kept_out=["a b.mov", "a b.mov"]),
+    "C": dict(files={"a b.mov": 21, "a b.mov": 22}, include="a b.mov", kept_out=["a b.mov", "a b.mov"]),
+    "D": dict(photos="my repo", nested="my repo", include="my repo",
+              kept_out=["my repo/IMG_0000.jpg", "my repo/x.md"]),
+    "E": dict(files={"a\\b.mov": 21, "a/b.mov": 21}, include="a\\b.mov", kept_out=["a\\b.mov", "a/b.mov"]),
+    "F": dict(files={"Secrets/keys.md": 0}, include="Secrets", vault_file="extra: ['^Secrets(\\/|$)']",
+              kept_out=["Secrets/keys.md"]),
+    "J": dict(files={"a b.mov": 21, "a b.mov": 1}, include="a b.mov", vault_file="leave_out: ['a b.mov']",
+              kept_out=["a b.mov", "a b.mov"], git=True),
+    "O": dict(files={"Secrets/keys.md": 0}, include="Secrets", vault_file="extra: ['^Secrets\\/']",
+              kept_out=["Secrets/keys.md"]),
+    "Q": dict(files={"Secrets/keys.md": 0}, include="Secrets", record_extra='["^Secrets\\\\/"]',
+              kept_out=["Secrets/keys.md"]),
+}
+
+
+@pytest.mark.parametrize("case", sorted(LEAK_CASES))
+def test_round11_the_verifiers_include_cases_leave_everything_out(tool, env, app, capsys, case):
+    c = LEAK_CASES[case]
+    path = livesync_vault(tool, env, app)
+    if c.get("git"):
+        git(path, "init", "-q")
+    for rel, mb in (c.get("files") or {}).items():
+        os.makedirs(os.path.dirname(os.path.join(path, rel)) or path, exist_ok=True)
+        with open(os.path.join(path, rel), "wb") as f:
+            f.truncate(mb * 1024 * 1024 if mb else 1)
+    if c.get("photos"):
+        os.makedirs(os.path.join(path, c["photos"]), exist_ok=True)
+        for i in range(20):
+            open(os.path.join(path, c["photos"], f"IMG_{i:04}.jpg"), "w").write("p")
+    if c.get("nested"):
+        os.makedirs(os.path.join(path, c["nested"]))
+        git(os.path.join(path, c["nested"]), "init", "-q")
+        open(os.path.join(path, c["nested"], "x.md"), "w").write("n")
+    if c.get("record_extra"):
+        rec = os.path.join(env["records"], tool.record_slug(path) + ".md")
+        text = open(rec).read()
+        open(rec, "w").write(text.replace("filter_extra: []", "filter_extra: " + c["record_extra"]))
     run(tool, path, capsys)
-    assert js_misses(data_json(path, "obsidian-livesync")["syncIgnoreRegEx"], [f"{folder}/e0.txt"], tool) == []
-    confirm_include(tool, env, path, folder)
+    confirm_include(tool, env, path, c["include"])
+    if c.get("vault_file"):
+        with open(os.path.join(path, ".vault-sync.yaml"), "a") as f:
+            f.write(c["vault_file"] + "\n")
     code, out = run(tool, path, capsys)
     assert code == 0, out
     joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
-    assert js_misses(joined, [f"{folder}/e0.txt"], tool) == [f"{folder}/e0.txt"]
-    obsidian = tool.obsidian_name(f"{folder}/e0.txt")
-    assert js_misses(joined, [obsidian], tool) == [obsidian]
+    forms = list(dict.fromkeys(c["kept_out"] + [tool.obsidian_name(p) for p in c["kept_out"]]))
+    assert js_misses(joined, forms, tool) == []
+    assert f"include not built yet: {c['include']} stays left out" in out
 
 
-def test_round10_an_included_path_an_entry_still_catches_is_reported(tool, env, app, capsys):
-    path = repo_livesync_vault(tool, env, app)
-    name = "talk notes.mp4"
-    with open(os.path.join(path, name), "wb") as f:
-        f.truncate(21 * 1024 * 1024)
-    git(path, "add", name)
-    run(tool, path, capsys)
-    confirm_include(tool, env, path, name)
-    with open(os.path.join(path, ".vault-sync.yaml"), "a") as f:
-        f.write("extra: ['\\.mp4$']\n")                           # John's own pattern still catches it
+@pytest.mark.parametrize("name", [" tax.md", "tax .md", " tax.md", "tax.md "])
+def test_round11_a_leave_out_name_with_a_space_at_either_end_is_not_trimmed(tool, env, app, capsys, name):
+    path = livesync_vault(tool, env, app)
+    open(os.path.join(path, name), "w").write("s")
+    open(os.path.join(path, ".vault-sync.yaml"), "w").write(
+        f"version: 1\nleave_out: [{json.dumps(name, ensure_ascii=False)}]\n")
     code, out = run(tool, path, capsys)
     assert code == 0, out
-    fm, _block, _ = record_of(tool, env, path)
-    assert any(line.startswith(name + " | ") for line in fm["filter_also_left_out"])
-    assert f"also left out, though no rule meant it: {name} | " in out
+    assert js_misses(data_json(path, "obsidian-livesync")["syncIgnoreRegEx"], [name], tool) == []
+
+
+def test_round11_a_string_filter_extra_is_one_entry(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path, extra='"^late"')
+    app.add_vault(path)
+    app.install("v", "obsidian-livesync", version="1.0.50", data={"syncIgnoreRegEx": ""})
+    app._set_enabled("v", "obsidian-livesync", True)
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    entries = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"].split("|[]|")
+    assert "^late" in entries and "l" not in entries and "^" not in entries
+    assert js_misses("|[]|".join(entries), ["notes/a.md"], tool) == ["notes/a.md"]
+
+
+def test_round11_a_filter_extra_of_another_type_stops_the_vault(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path, extra="7")
+    code, out = run(tool, path, capsys)
+    assert code == 2 and "filter_extra is a int" in out
 
 
 def test_round10_without_node_the_last_neighbour_report_is_kept(tool, env, app, capsys, monkeypatch):
