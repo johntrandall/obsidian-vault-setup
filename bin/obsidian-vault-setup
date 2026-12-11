@@ -1952,7 +1952,10 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
     meant_folders = [r for r, folder in meant if folder]
 
     def is_meant(path):
-        return (path in meant_files or by_pattern(path, False) or path in includes
+        # a path John included is never "meant": if any entry still catches it, it is reported (round 10)
+        if path in includes or any(path.startswith(i + "/") for i in includes):
+            return False
+        return (path in meant_files or by_pattern(path, False)
                 or any(path.startswith(f + "/") for f in meant_folders))
 
     should_sync = sorted(p for p in candidates if not is_meant(p))
@@ -2184,7 +2187,10 @@ def merge_left_out(previous, from_plugin, computed, retired, includes):
     and drop only (a) entries the defaults file retires, matched exactly as whole entries, and (b) the entry of a
     path John confirmed for inclusion. Returns (final, kept_from_plugin, added, dropped)."""
     retired = set(retired or [])
-    include_entries = {path_entry(p, True) for p in includes} | {path_entry(p, False) for p in includes}
+    include_entries = set()
+    for p in includes:   # every form an entry was written for (round 10: a rewritten name has several)
+        for form in entry_forms(p):
+            include_entries |= {path_entry(form, True), path_entry(form, False), link_entry(form)}
     final, dropped = [], []
     for entry in previous:
         if entry in retired or entry in include_entries:
@@ -2399,16 +2405,20 @@ def run_setup(path, args):
 
             # Stage 3: the left-out lists.
             mark("3-left-out", "started")
-            if rec.exists and rec.fm.get("filter_extra") and not block.get("filter_extra_folded"):
-                merged = list(dict.fromkeys(list(choices.get("extra") or []) + list(rec.fm["filter_extra"])))
-                new_choices = dict(choices, extra=merged)
-                raw_choices = write_vault_file(path, raw_choices, new_choices)
-                choices = new_choices
-                rec.log(f"filter_extra {json.dumps(rec.fm['filter_extra'])} moved into {VAULT_FILE} "
-                        "(left uncommitted for the vault's own project)")
-                changes.append(f"moved the record's filter_extra into {VAULT_FILE} (uncommitted in the vault's home)")
+            # The vault's own file is the one home of its extra entries (D2 section 3). Any entry on the record's
+            # filter_extra, on the first run or added later, moves into it: an addition only (round 10).
+            if rec.exists and rec.fm.get("filter_extra"):
+                incoming = [e for e in rec.fm["filter_extra"] if e not in (choices.get("extra") or [])]
+                if incoming:
+                    new_choices = dict(choices, extra=list(choices.get("extra") or []) + incoming)
+                    raw_choices = write_vault_file(path, raw_choices, new_choices)
+                    choices = new_choices
+                    rec.log(f"filter_extra {json.dumps(incoming)} moved into {VAULT_FILE} "
+                            "(left uncommitted for the vault's own project)")
+                    changes.append(f"moved the record's filter_extra {json.dumps(incoming)} into {VAULT_FILE} "
+                                   "(uncommitted in the vault's home)")
                 rec.set("filter_extra", [])
-                block["filter_extra_folded"] = stamp()
+                block.setdefault("filter_extra_folded", stamp())
             if raw_choices is not None:
                 import hashlib
                 digest = hashlib.sha256(raw_choices.encode()).hexdigest()
@@ -2457,12 +2467,15 @@ def run_setup(path, args):
             # Neighbours (round 9): every file meant to sync that the finished list catches, recomputed on every run
             # from the list as written (kept entries and extra patterns included). Reported, never a stop.
             if None in caught:
-                out.append("neighbours not checked: node is not installed (the report of files a left-out entry also "
-                           "catches needs it; nothing in this vault needed rule B's check)")
-                caught = [c for c in caught if c is not None]
-            neighbour_lines = sorted(dict.fromkeys(f"{path} | {entry}" for path, entry in caught))
-            if neighbour_lines != list(rec.fm.get("filter_also_left_out") or []):
-                rec.set("filter_also_left_out", neighbour_lines)
+                # Not computed this run: the record keeps the last computed report (round 10), and says so.
+                neighbour_lines = list(rec.fm.get("filter_also_left_out") or [])
+                out.append("neighbours not recomputed: node is not installed (the report of files a left-out entry also "
+                           "catches needs it); the record keeps the last computed report"
+                           + (f" ({len(neighbour_lines)} line(s))" if neighbour_lines else ""))
+            else:
+                neighbour_lines = sorted(dict.fromkeys(f"{path} | {entry}" for path, entry in caught))
+                if neighbour_lines != list(rec.fm.get("filter_also_left_out") or []):
+                    rec.set("filter_also_left_out", neighbour_lines)
             for line_text in neighbour_lines:
                 out.append(f"also left out, though no rule meant it: {line_text}")
             if kept != list(rec.fm.get("filter_kept") or []):

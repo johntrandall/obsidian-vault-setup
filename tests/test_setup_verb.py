@@ -1181,3 +1181,146 @@ def test_round9_the_python_form_of_obsidians_name_matches_the_model(tool):
     out = subprocess.run([shutil.which("node"), "-e", tool.OBSIDIAN_NORMALIZE_JS + script], input=json.dumps(paths),
                          capture_output=True, text=True)
     assert json.loads(out.stdout) == [tool.obsidian_name(p) for p in paths]
+
+
+# ---- round 10: includes of rewritten names, the report without node, filter_extra after the fold
+
+def confirm_include(tool, env, home, rel):
+    """John's confirmed decision on the record (the later `omit` verb writes it), and the include in the vault's file."""
+    rec = os.path.join(env["records"], tool.record_slug(home) + ".md")
+    fm, body = tool.parse_record(open(rec).read())
+    block = tool.read_setup_block(body)
+    block.setdefault("filter_confirmed", []).append({"path": rel, "decision": "include", "who": "John",
+                                                     "when": "2026-12-11T00:00:00-05:00"})
+    open(rec, "w").write(tool.dump_record(fm, tool.write_setup_block(body, block)))
+    open(os.path.join(home, ".vault-sync.yaml"), "w").write(f"version: 1\ninclude: [{json.dumps(rel, ensure_ascii=False)}]\n")
+
+
+@pytest.mark.parametrize("name", ["talk notes.mp4", "talk notes.mp4"])
+def test_round10_a_confirmed_include_of_a_rewritten_name_drops_every_form(tool, env, app, capsys, name):
+    """A tracked 21 MB media file (rule G) with a name Obsidian rewrites: after John's include no form stays."""
+    path = repo_livesync_vault(tool, env, app)
+    with open(os.path.join(path, name), "wb") as f:
+        f.truncate(21 * 1024 * 1024)
+    git(path, "add", name)
+    run(tool, path, capsys)
+    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
+    assert js_misses(joined, [name], tool) == []                      # left out and listed, before the include
+    confirm_include(tool, env, path, name)
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
+    assert js_misses(joined, [name], tool) == [name]                  # syncs now
+    obsidian = tool.obsidian_name(name)
+    assert js_misses(joined, [obsidian], tool) == [obsidian]          # and no entry is left for Obsidian's form
+    fm, _block, _ = record_of(tool, env, path)
+    assert not fm.get("filter_also_left_out")
+
+
+def test_round10_a_confirmed_include_of_a_folder_with_a_rewritten_name_drops_every_form(tool, env, app, capsys):
+    path = repo_livesync_vault(tool, env, app)
+    folder = "Old Exports"
+    os.makedirs(os.path.join(path, folder))
+    for i in range(12):
+        with open(os.path.join(path, folder, f"e{i}.txt"), "wb") as f:
+            f.truncate(10 * 1024 * 1024)
+    git(path, "add", folder)
+    run(tool, path, capsys)
+    assert js_misses(data_json(path, "obsidian-livesync")["syncIgnoreRegEx"], [f"{folder}/e0.txt"], tool) == []
+    confirm_include(tool, env, path, folder)
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
+    assert js_misses(joined, [f"{folder}/e0.txt"], tool) == [f"{folder}/e0.txt"]
+    obsidian = tool.obsidian_name(f"{folder}/e0.txt")
+    assert js_misses(joined, [obsidian], tool) == [obsidian]
+
+
+def test_round10_an_included_path_an_entry_still_catches_is_reported(tool, env, app, capsys):
+    path = repo_livesync_vault(tool, env, app)
+    name = "talk notes.mp4"
+    with open(os.path.join(path, name), "wb") as f:
+        f.truncate(21 * 1024 * 1024)
+    git(path, "add", name)
+    run(tool, path, capsys)
+    confirm_include(tool, env, path, name)
+    with open(os.path.join(path, ".vault-sync.yaml"), "a") as f:
+        f.write("extra: ['\\.mp4$']\n")                           # John's own pattern still catches it
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    fm, _block, _ = record_of(tool, env, path)
+    assert any(line.startswith(name + " | ") for line in fm["filter_also_left_out"])
+    assert f"also left out, though no rule meant it: {name} | " in out
+
+
+def test_round10_without_node_the_last_neighbour_report_is_kept(tool, env, app, capsys, monkeypatch):
+    path = plain_vault(tool, env, app)
+    ls = data_json(path, "obsidian-livesync")
+    ls["syncIgnoreRegEx"] = "^projects\\/"
+    write_json(os.path.join(path, ".obsidian/plugins/obsidian-livesync/data.json"), ls)
+    run(tool, path, capsys)
+    fm, _block, _ = record_of(tool, env, path)
+    assert fm["filter_also_left_out"] == ["projects/plan.md | ^projects\\/"]
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    assert "neighbours not recomputed: node is not installed" in out
+    fm, _block, _ = record_of(tool, env, path)
+    assert fm["filter_also_left_out"] == ["projects/plan.md | ^projects\\/"]
+
+
+def test_round10_a_filter_extra_added_after_the_fold_reaches_the_list(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path, extra='["^early/"]')
+    app.add_vault(path)
+    app.install("v", "obsidian-livesync", version="1.0.50", data={"syncIgnoreRegEx": ""})
+    app._set_enabled("v", "obsidian-livesync", True)
+    run(tool, path, capsys)                                            # the first fold: ^early/
+    rec = os.path.join(env["records"], tool.record_slug(path) + ".md")
+    assert tool.read_setup_block(tool.parse_record(open(rec).read())[1]).get("filter_extra_folded")
+    text = open(rec).read()
+    open(rec, "w").write(text.replace("filter_extra: []", 'filter_extra: ["^late/"]'))
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    assert 'moved the record\'s filter_extra ["^late/"] into .vault-sync.yaml' in out
+    assert "^late/" in data_json(path, "obsidian-livesync")["syncIgnoreRegEx"].split("|[]|")
+    assert yaml.safe_load(open(os.path.join(path, ".vault-sync.yaml")))["extra"] == ["^early/", "^late/"]
+    fm, _block, _ = record_of(tool, env, path)
+    assert fm["filter_extra"] == []
+
+
+# ---- the daemon verifier's unproven items, where a few lines prove them
+
+def test_round10_a_settings_write_that_does_not_read_back_is_a_hand_off(tool, env, app, capsys):
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    app.apply_settings = lambda name, pid, settings, hook=None: "OK"   # answers OK, writes nothing
+    tool.apply_settings = app.apply_settings
+    code, out = run(tool, path, capsys)
+    assert code == 1 and "does not read back the values" in out
+    _fm, block, _ = record_of(tool, env, path)
+    assert "plugin:window-title:template" in block["pending"]          # still announced, settled by the next run
+
+
+def test_round10_the_setup_tools_record_is_saved_through_a_uniquely_named_temporary_file(tool, env, monkeypatch):
+    import tempfile
+    path = vault(env)
+    write_record(env["records"], tool, path)
+    rec = tool.VaultRecord(env["records"], path)
+    rec.log("x")
+    seen = []
+    real = tempfile.mkstemp
+    monkeypatch.setattr(tempfile, "mkstemp", lambda **k: seen.append(k) or real(**k))
+    assert rec.save()
+    assert seen and seen[0]["suffix"] == ".tmp" and seen[0]["prefix"].startswith(".")
+    assert not [n for n in os.listdir(env["records"]) if n.endswith(".tmp")]
+
+
+def test_round10_the_records_filter_code_include_keeps_code(tool, env, app, capsys):
+    path = livesync_vault(tool, env, app)
+    rec = os.path.join(env["records"], tool.record_slug(path) + ".md")
+    text = open(rec).read()
+    open(rec, "w").write(text.replace('filter_code: "exclude"', 'filter_code: "include"'))
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    assert js_misses(data_json(path, "obsidian-livesync")["syncIgnoreRegEx"], ["src/x.py"], tool) == ["src/x.py"]
