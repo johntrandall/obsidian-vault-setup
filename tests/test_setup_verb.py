@@ -749,17 +749,17 @@ def test_a_broken_repository_stops_the_run_with_no_list_written(tool, env, app, 
 
 # ---- round 6: rule B's entries are unconditional, and the finished list is checked by JavaScript
 
-def js_misses(joined, paths):
-    """The paths the list does not match, tested by node the way LiveSync tests them (flag i)."""
-    node = shutil.which("node")
-    if not node:
+def js_misses(joined, paths, tool=None):
+    """The paths the list does not keep out, as LiveSync reads it: LiveSync's own functions cut from a bundle on this
+    Mac when there is one, else the tool's model of them (round 7: the earlier helper skipped LiveSync's strip)."""
+    from setup_harness import bundle_functions, livesync_bundle, run_livesync_parse
+    if not shutil.which("node"):
         pytest.skip("skipped: node is not installed, so LiveSync's matching cannot be run")
-    script = ("const {patterns,paths}=JSON.parse(require('fs').readFileSync(0,'utf8'));"
-              "const r=patterns.map(p=>new RegExp(p,'i'));"
-              "process.stdout.write(JSON.stringify(paths.filter(x=>!r.some(q=>q.test(x)))))")
-    out = subprocess.run([node, "-e", script], input=json.dumps({"patterns": [p for p in joined.split("|[]|") if p],
-                                                                 "paths": paths}), capture_output=True, text=True)
-    return json.loads(out.stdout)
+    bundle = livesync_bundle()
+    prelude = bundle_functions(bundle) if bundle else (tool or load_tool()).LIVESYNC_MODEL_JS
+    [answer] = run_livesync_parse(prelude, [[joined, "i", paths]])
+    assert answer != "error", f"LiveSync could not parse {joined!r}"
+    return [p for p, kept_out in zip(paths, answer) if not kept_out]
 
 
 def repo_livesync_vault(tool, env, app):
@@ -860,3 +860,129 @@ def test_round6_a_pattern_on_a_folder_alone_does_not_hide_it_from_the_other_rule
     choices = {"extra": ["^notes/$"], "code": None, "include": [], "leave_out": []}
     r = tool.compute_left_out(path, MANIFEST["sync_filter"], choices)
     assert any(u["path"] == "notes/" for u in r["undecided"])
+
+
+# ---- round 7: what LiveSync strips, inversion, and node's answers
+
+@pytest.mark.parametrize("name, ignore", [
+    ("my secret.md", "my secret.md"),
+    ("Private Journal/2026.md", "Private Journal/"),
+    ("client files/ssn.md", "client files/"),
+    ("dump.log\n", "*.log?"),
+    ("a\tb.md", "a?b.md"),
+])
+def test_round7_a_git_ignored_name_with_what_livesync_strips_is_kept_out(tool, env, app, capsys, name, ignore):
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".gitignore"), "w").write(ignore.replace(" ", "\\ ") + "\n" if ignore.endswith(" ") else ignore + "\n")
+    full = os.path.join(path, name)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    open(full, "w").write("s")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
+    assert " " not in joined and "\n" not in joined and "\t" not in joined and "\r" not in joined
+    assert js_misses(joined, [name], tool) == []
+    assert js_misses(joined, ["notes/a.md"], tool) == ["notes/a.md"]     # ordinary notes still sync
+
+
+def test_round7_a_leave_out_path_with_a_space_is_kept_out(tool, env, app, capsys):
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".vault-sync.yaml"), "w").write("version: 1\nleave_out: ['Tax Papers']\n")
+    os.makedirs(os.path.join(path, "Tax Papers"))
+    open(os.path.join(path, "Tax Papers", "2025.md"), "w").write("s")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    assert js_misses(data_json(path, "obsidian-livesync")["syncIgnoreRegEx"], ["Tax Papers/2025.md"], tool) == []
+
+
+def test_round7_an_extra_pattern_holding_a_space_is_written_encoded(tool, env, app, capsys):
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".vault-sync.yaml"), "w").write("version: 1\nextra: ['^Old Notes/']\n")
+    os.makedirs(os.path.join(path, "Old Notes"))
+    open(os.path.join(path, "Old Notes", "a.md"), "w").write("s")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
+    assert "^Old\\x20Notes/" in joined.split("|[]|")
+    assert js_misses(joined, ["Old Notes/a.md"], tool) == []
+
+
+def test_round7_a_kept_entry_livesync_reads_stripped_is_reported_not_rewritten(tool, env, app, capsys):
+    path = livesync_vault(tool, env, app, current="^Old Notes/")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    assert "^Old Notes/" in data_json(path, "obsidian-livesync")["syncIgnoreRegEx"].split("|[]|")   # not rewritten
+    assert 'kept: LiveSync reads this without its spaces: "^Old Notes/"' in out
+    fm, _block, body = record_of(tool, env, path)
+    assert fm["filter_kept_stripped"] == ["^Old Notes/"]
+    run(tool, path, capsys)
+    _fm, _block, body = record_of(tool, env, path)
+    assert body.count("kept: LiveSync reads this without its spaces") == 1
+
+
+def test_round7_an_inverting_entry_in_the_plugins_list_stops(tool, env, app, capsys):
+    path = livesync_vault(tool, env, app, current="!!^notes/")
+    code, out = run(tool, path, capsys)
+    assert code == 2 and "inverted pattern" in out
+    assert not any(c[0] == "livesync" for c in app.calls)
+
+
+def test_round7_an_inverting_entry_hidden_by_a_space_stops(tool, env, app, capsys):
+    path = livesync_vault(tool, env, app, current="! !^notes/")      # LiveSync strips the space: !!^notes/
+    code, out = run(tool, path, capsys)
+    assert code == 2 and "inverted pattern" in out
+
+
+def test_round7_an_inverting_extra_in_the_vault_file_stops(tool, env, app, capsys):
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".vault-sync.yaml"), "w").write("version: 1\nextra: ['!!^notes/']\n")
+    code, out = run(tool, path, capsys)
+    assert code == 2 and "inverted pattern" in out
+
+
+def test_round7_a_leading_bang_in_an_extra_is_escaped(tool):
+    assert tool.encode_pattern("!x") == "\\!x"
+    assert tool.encode_pattern("^a\\ b") == "^a\\x20b"          # an escaped space too
+
+
+@pytest.mark.parametrize("returncode, stdout", [(1, "{}"), (0, "[]"), (0, ""), (0, '{"missed": "x"}'), (1, '{"missed": []}')])
+def test_round7_node_answers_that_are_not_a_clean_result_stop(tool, monkeypatch, returncode, stdout):
+    monkeypatch.setattr(tool.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], returncode, stdout, ""))
+    with pytest.raises(tool.Stop):
+        tool.livesync_gaps("^a", ["a"])
+
+
+def test_round7_the_model_answers_as_livesyncs_own_functions_do(tool):
+    """The tool's model of LiveSync's parsing against the functions cut from the real bundle, on the same lists,
+    flags and paths: identical answers required."""
+    from setup_harness import bundle_functions, livesync_bundle, run_livesync_parse
+    bundle = livesync_bundle()
+    if not bundle:
+        pytest.skip("skipped: no LiveSync bundle on this Mac (no vault in Obsidian's list has the plugin)")
+    if not shutil.which("node"):
+        pytest.skip("skipped: node is not installed")
+    paths = ["my secret.md", "mysecret.md", "Private Journal/2026.md", "PRIVATE JOURNAL/x.md", "dump.log\n", "dump.log",
+             "a\tb.md", "notes/a.md", "src/x.py", ".obsidian/plugins/x/data.json", "Tax Papers/2025.md", "!!x"]
+    lists = ["^my\\x20secret\\.md$", "^my secret\\.md$", "^Private\\x20Journal\\/|[]|(^|/)src/", "^dump\\.log\\n$",
+             "^dump\\.log\n$", "^a\\tb\\.md$", "!!^notes/", "! !^notes/", "|[]||[]|^Tax\\x20Papers/|[]|", "(", "",
+             "^\\!!x$", "\\.obsidian\\/", "^private\\x20journal\\/"]
+    cases = [[l, flags, paths] for l in lists for flags in ("i", "")]
+    model = run_livesync_parse(tool.LIVESYNC_MODEL_JS, cases)
+    real = run_livesync_parse(bundle_functions(bundle), cases)
+    assert model == real
+
+
+def test_round7_the_check_follows_the_vaults_case_setting(tool):
+    if not shutil.which("node"):
+        pytest.skip("skipped: node is not installed")
+    assert tool.livesync_gaps("^A\\.md$", ["a.md"]) == []                          # LiveSync's default: flag i
+    assert tool.livesync_gaps("^A\\.md$", ["a.md"], case_sensitive=True) == ["a.md"]  # handleFilenameCaseSensitive on
+
+
+def test_round7_a_default_pattern_holding_a_space_is_written_encoded(tool, tmp_path):
+    rules = json.loads(json.dumps(MANIFEST["sync_filter"]))
+    rules["default"]["drafts"] = ["^Old Drafts/"]
+    rules["by_type"] = rules["by_type"] + ["\\.tmp file$"]
+    r = tool.compute_left_out(str(tmp_path), rules)
+    assert "^Old\\x20Drafts/" in r["entries"] and "\\.tmp\\x20file$" in r["entries"]
+    assert all(" " not in e for e in r["entries"])

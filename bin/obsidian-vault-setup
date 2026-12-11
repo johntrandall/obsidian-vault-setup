@@ -1452,6 +1452,9 @@ def read_vault_file(vault_path):
     if not isinstance(extra, list) or not all(isinstance(e, str) and e for e in extra):
         raise Stop(f"{VAULT_FILE}: `extra` must be a list of regular expressions")
     for entry in extra:
+        if entry.replace("\n", "").replace(" ", "").startswith("!!"):
+            raise Stop(f"{VAULT_FILE}: `extra` entry {entry!r} starts with !!, which LiveSync reads as an inverted pattern "
+                       "(it would leave out every path the rest does not match); setup never writes one")
         if LIVESYNC_SEPARATOR in entry:
             raise Stop(f"{VAULT_FILE}: `extra` entry {entry!r} holds LiveSync's separator {LIVESYNC_SEPARATOR}")
         try:
@@ -1494,7 +1497,31 @@ def _escape(path):
     """Escape a path for an entry valid both in Python and in JavaScript (with or without the u flag): only the
     regular-expression syntax characters and `/` are escaped (Python's re.escape also escapes `-`, which a
     JavaScript pattern with the u flag refuses)."""
-    return "".join("\\" + c if c in "\\^$.|?*+()[]{}/" else c for c in path)
+    return "".join(STRIPPED_BY_LIVESYNC.get(c) or ("\\" + c if c in "\\^$.|?*+()[]{}/" else c) for c in path)
+
+
+# LiveSync removes every line feed and space from the whole list before it splits it (parseCustomRegExpList, quoted
+# at LIVESYNC_MODEL_JS), so no entry may carry meaning in one: they are written as escapes. A carriage return and a
+# tab are written the same way, so the list holds no raw control character at all (round 7).
+STRIPPED_BY_LIVESYNC = {" ": "\\x20", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def encode_pattern(pattern):
+    """A pattern from the vault's own file as the tool writes it: a space, line feed, carriage return or tab (raw, or
+    after a backslash) becomes its escape, and a leading `!` is escaped so LiveSync never reads `!!` as its inversion.
+    The meaning is unchanged in both engines."""
+    out, i = [], 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\" and i + 1 < len(pattern):
+            nxt = pattern[i + 1]
+            out.append(STRIPPED_BY_LIVESYNC.get(nxt) or pattern[i:i + 2])
+            i += 2
+            continue
+        out.append(STRIPPED_BY_LIVESYNC.get(c, c))
+        i += 1
+    text = "".join(out)
+    return "\\" + text if text.startswith("!") else text
 
 
 def path_entry(rel, is_dir):
@@ -1722,11 +1749,11 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
     add(VAULT_FILE_ENTRY, "the vault's own file, left out regardless")
     for group, patterns in groups.items():
         for p in patterns or []:
-            add(p, f"A: default list ({group})")
+            add(encode_pattern(p), f"A: default list ({group})")
     for p in rules.get("by_type") or []:
-        add(p, "D: by type")
+        add(encode_pattern(p), "D: by type")
     for p in choices.get("extra") or []:
-        add(p, "F: the vault's own file (extra)")
+        add(encode_pattern(p), "F: the vault's own file (extra)")
     patterns = [python_pattern(e) for e in list(entries)]
 
     def by_pattern(rel, is_dir):
@@ -1976,47 +2003,79 @@ def covered_files(vault_path, rel, kind, limit=200):
     return out
 
 
-LIVESYNC_CHECK_JS = r"""
+# LiveSync 1.0.50, main.js, read on 2026-12-10 (1.0.54 identical in these lines; its caller adds one condition that
+# does not touch the ignore list). Quoted as minified:
+#   function parseCustomRegExpList(_,ee,ne){const ie=null!=ne?ne:",",re=`${null!=_?_:""}`,
+#       se=re.replace(/\n| /g,"").split(ie).filter(_=>_);return se.map(_=>new CustomRegExp(_,ee))}
+#   function parseCustomRegExp(_){return _.startsWith("!!")?[!0,_.slice(2)]:[!1,_]}
+#   CustomRegExp=class{constructor(_,ee){...const[ne,ie]=parseCustomRegExp(_);this.pattern=ie;
+#       this.regexp=new RegExp(ie,ee);this.negate=ne}test(_){return this.negate?!this.regexp.test(_):this.regexp.test(_)}}
+#   function getFileRegExp(_,ee){const ne=_.handleFilenameCaseSensitive?"":"i"; ... return parseCustomRegExpList(ie,ne,"|[]|")}
+#   function isTargetFile(_,ee){...re=ie?ee.substring(ICHeader.length):ee; ...
+#       if(ne.syncIgnoreRegEx){const _=getFileRegExp(ne,"syncIgnoreRegEx");if(_.some(_=>_.test(re)))return!1}return!0}
+# So: the whole list loses every line feed and space, is split on |[]|, empty pieces dropped; a piece starting !! is
+# inverted; each is new RegExp(piece, flags) with flags "i" unless handleFilenameCaseSensitive (default false); it is
+# tested against the vault path (an internal file's path with its "i:" header removed: hidden files obey the list
+# too); an invalid piece throws. The model below follows those lines one for one.
+LIVESYNC_MODEL_JS = r"""
+function parseCustomRegExp(p) { return p.startsWith("!!") ? [true, p.slice(2)] : [false, p]; }
+class CustomRegExp {
+  constructor(p, flags) { const [neg, pattern] = parseCustomRegExp(p); this.pattern = pattern; this.regexp = new RegExp(pattern, flags); this.negate = neg; }
+  test(path) { return this.negate ? !this.regexp.test(path) : this.regexp.test(path); }
+}
+function parseCustomRegExpList(list, flags, delimiter) {
+  return `${list ?? ""}`.replace(/\n| /g, "").split(delimiter).filter(x => x).map(x => new CustomRegExp(x, flags));
+}
+"""
+
+LIVESYNC_CHECK_JS = LIVESYNC_MODEL_JS + r"""
 let data = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => { data += chunk; });
 process.stdin.on('end', () => {
-  const { patterns, paths } = JSON.parse(data);
-  const compiled = [];
-  for (const p of patterns) {
-    try { compiled.push(new RegExp(p, 'i')); }
-    catch (e) { process.stdout.write(JSON.stringify({ error: 'pattern ' + JSON.stringify(p) + ': ' + e.message })); return; }
-  }
+  const { list, flags, paths } = JSON.parse(data);
+  let compiled;
+  try { compiled = parseCustomRegExpList(list, flags, "|[]|"); }
+  catch (e) { process.stdout.write(JSON.stringify({ error: e.message })); return; }
+  const inverted = compiled.filter(r => r.negate).map(r => "!!" + r.pattern);
   const missed = paths.filter(path => !compiled.some(r => r.test(path)));
-  process.stdout.write(JSON.stringify({ missed }));
+  process.stdout.write(JSON.stringify({ missed, inverted }));
 });
 """
 
 
-def livesync_gaps(joined, paths):
+def livesync_gaps(joined, paths, case_sensitive=False):
     """The final check (round 6): the paths of `paths` that the finished list does not match, tested the way LiveSync
     tests them: the list split on its separator, each pattern a JavaScript RegExp with flag i, against each file path,
     by node. Patterns and paths go in as JSON on stdin, never through a shell. No node: Stop; Python's engine is never
     the fallback."""
-    if not paths:
+    pieces = joined.replace("\n", "").replace(" ", "").split(LIVESYNC_SEPARATOR)
+    if not paths and not any(p.startswith("!!") for p in pieces):
         return []
     node = shutil.which("node")
     if not node:
         raise Stop("node is not installed: the finished left-out list cannot be checked the way LiveSync reads it, so "
                    "nothing is written")
-    patterns = [p for p in joined.split(LIVESYNC_SEPARATOR) if p]
-    payload = json.dumps({"patterns": patterns, "paths": paths}, ensure_ascii=True)
+    payload = json.dumps({"list": joined, "flags": "" if case_sensitive else "i", "paths": paths}, ensure_ascii=True)
     try:
         out = subprocess.run([node, "-e", LIVESYNC_CHECK_JS], input=payload, capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.SubprocessError) as e:
         raise Stop(f"node could not check the finished list ({e.__class__.__name__}): nothing is written")
+    if out.returncode:
+        raise Stop(f"node failed checking the finished list (exit {out.returncode}: {(out.stderr or out.stdout).strip()[:160]}): "
+                   "nothing is written")
     try:
         answer = json.loads(out.stdout)
     except ValueError:
-        raise Stop(f"node gave no answer on the finished list (exit {out.returncode}: {out.stderr.strip()[:160]}): nothing is written")
+        answer = None
+    if not isinstance(answer, dict) or (not answer.get("error") and not isinstance(answer.get("missed"), list)):
+        raise Stop(f"node gave no usable answer on the finished list ({out.stdout.strip()[:80]!r}): nothing is written")
     if answer.get("error"):
-        raise Stop(f"LiveSync could not read the finished list ({answer['error'][:200]}): nothing is written")
-    return answer.get("missed") or []
+        raise Stop(f"LiveSync could not read the finished list ({str(answer['error'])[:200]}): nothing is written")
+    if answer.get("inverted"):
+        raise Stop(f"the finished list holds an inverted pattern as LiveSync reads it ({answer['inverted'][0][:120]!r}), which "
+                   "would leave out every path the rest does not match; setup never writes one, so nothing is written")
+    return answer["missed"]
 
 
 def _has_files(folder):
@@ -2299,7 +2358,8 @@ def run_setup(path, args):
                                                           rules.get("retired"), computed["includes"])
             # The final check (round 6): every path git keeps out must be matched by the finished list the way
             # LiveSync's JavaScript matches it, before the list is written anywhere (LiveSync or the record).
-            gaps = livesync_gaps(LIVESYNC_SEPARATOR.join(final), computed["must_cover"])
+            gaps = livesync_gaps(LIVESYNC_SEPARATOR.join(final), computed["must_cover"],
+                                 case_sensitive=bool((ls or {}).get("handleFilenameCaseSensitive")))
             if gaps:
                 shown = ", ".join(json.dumps(g) for g in gaps[:5]) + (f" and {len(gaps) - 5} more" if len(gaps) > 5 else "")
                 return stop("3-left-out", f"the finished list would not keep out {len(gaps)} path(s) git keeps out, as "
@@ -2316,6 +2376,14 @@ def run_setup(path, args):
                 rec.set("filter_kept", kept)
             if from_plugin:
                 rec.log(f"kept from the plugin's list (not written by setup): {json.dumps(from_plugin)}")
+            stripped = [e for e in final if e not in computed["entries"] and (" " in e or "\n" in e)]
+            new_stripped = [e for e in stripped if e not in (rec.fm.get("filter_kept_stripped") or [])]
+            if new_stripped:
+                rec.set("filter_kept_stripped", list(dict.fromkeys(list(rec.fm.get("filter_kept_stripped") or []) + new_stripped)))
+                for e in new_stripped:
+                    rec.log(f"kept: LiveSync reads this without its spaces: {json.dumps(e)}")
+            for e in stripped:
+                out.append(f"kept: LiveSync reads this without its spaces: {json.dumps(e)}")
             if dropped:
                 rec.set("filter_dropped", list(dict.fromkeys(list(rec.fm.get("filter_dropped") or []) + dropped)))
                 rec.log(f"dropped from the left-out list: {json.dumps(dropped)}")

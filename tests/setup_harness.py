@@ -271,3 +271,59 @@ def write_record(records, tool, home, policy="default", extra="[]"):
 
 def git(folder, *argv):
     return subprocess.run(["git", "-C", str(folder)] + list(argv), capture_output=True, text=True, check=True).stdout
+
+
+# ---- LiveSync's own parsing, cut from a real bundle at test time (round 7)
+
+def livesync_bundle():
+    """A LiveSync main.js on this Mac: $OBSIDIAN_LIVESYNC_BUNDLE, else the first vault in Obsidian's list that has the
+    plugin. None when there is none (the tests that need it skip with that reason)."""
+    explicit = os.environ.get("OBSIDIAN_LIVESYNC_BUNDLE")
+    if explicit:
+        return explicit if os.path.exists(explicit) else None
+    try:
+        with open(os.path.expanduser("~/Library/Application Support/obsidian/obsidian.json")) as f:
+            vaults = json.load(f).get("vaults", {}).values()
+    except (OSError, ValueError):
+        return None
+    for v in vaults:
+        path = os.path.join(v.get("path", ""), ".obsidian", "plugins", "obsidian-livesync", "main.js")
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def bundle_functions(path):
+    """parseCustomRegExp, parseCustomRegExpList and CustomRegExp, cut verbatim from the bundle, as one script."""
+    text = open(path, encoding="utf-8").read()
+    a = text.index("function parseCustomRegExp(")
+    one = text[a:text.index("function isValidRegExp", a)]
+    b = text.index("function parseCustomRegExpList(")
+    two = text[b:text.index("function constructCustomRegExpList", b)]
+    c = text.index("CustomRegExp=class{")
+    depth, i = 0, text.index("{", c)
+    while True:
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        if depth == 0:
+            break
+        i += 1
+    three = text[c:i + 1]
+    return "const __publicField=(o,k,v)=>(o[k]=v,v);let CustomRegExp;" + one + two + three + ";"
+
+
+def run_livesync_parse(prelude, cases):
+    """For each (list, flags, paths): which paths the list ignores, or "error" when it does not parse, using the
+    parseCustomRegExpList the prelude defines."""
+    import shutil as _shutil
+    node = _shutil.which("node")
+    script = prelude + r"""
+const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const out = cases.map(([list, flags, paths]) => {
+  try { const c = parseCustomRegExpList(list, flags, "|[]|"); return paths.map(p => c.some(r => r.test(p))); }
+  catch (e) { return "error"; }
+});
+process.stdout.write(JSON.stringify(out));
+"""
+    out = subprocess.run([node, "-e", script], input=json.dumps(cases), capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
