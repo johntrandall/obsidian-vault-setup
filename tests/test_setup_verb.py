@@ -1002,6 +1002,7 @@ ODD_NAMES = [
     ("a\\b secret.md", "a?b secret.md"),
     ("\U0001F512 secret.md", "*secret.md"),
     ("se\u200bcret.md", "se*cret.md"),
+    ("\u0424\u043e\u0442\u043e/\u0441\u043d\u0438\u043c\u043e\u043a.md", "\u0424\u043e\u0442\u043e/"),
 ]
 
 
@@ -1033,36 +1034,15 @@ def test_round8_ordinary_notes_beside_an_odd_named_ignored_file_still_sync(tool,
         ["notes/plan.md", "notes/budget.md", "notes/tax-notes.md"]
 
 
-def test_round8_a_widened_entry_that_catches_a_neighbour_is_shown_on_the_record(tool, env, app, capsys):
-    path = repo_livesync_vault(tool, env, app)
-    open(os.path.join(path, ".gitignore"), "w").write("a b.md\n")
-    open(os.path.join(path, "a b.md"), "w").write("s")
-    open(os.path.join(path, "a-b.md"), "w").write("n")      # git keeps it; ^a[^/]+b\.md$ also catches it
-    git(path, "add", "a-b.md")
-    code, out = run(tool, path, capsys)
-    assert code == 0, out
-    assert "also left out by a widened entry: a-b.md | ^a[^/]+b\\.md$" in out
-    fm, _block, _ = record_of(tool, env, path)
-    assert "^a[^/]+b\\.md$ | a b.md" in fm["filter_widened"]
-    assert fm["filter_also_left_out"] == ["a-b.md | ^a[^/]+b\\.md$"]
-
-
-def test_round8_an_extra_pattern_is_johns_and_is_not_widened(tool, tmp_path):
-    choices = {"extra": ["^Old Notes/(a|b)\\.md$"], "code": None, "include": [], "leave_out": []}
-    r = tool.compute_left_out(str(tmp_path), MANIFEST["sync_filter"], choices)
-    assert "^Old\\x20Notes/(a|b)\\.md$" in r["entries"]
-    assert not r["widened"]
-
-
 def test_round8_the_check_judges_obsidians_form_of_a_path(tool):
     """An entry that matches the disk name but not Obsidian's form is a miss: the check stops."""
     if not shutil.which("node"):
         pytest.skip("skipped: node is not installed")
     disk = "bank\u00a0statement.md"
-    exact_disk_entry = "^bank\u00a0statement\\.md$"     # matches the disk name only
-    missed = tool.livesync_gaps(exact_disk_entry, [disk])
+    missed = tool.livesync_gaps("^bank\u00a0statement\\.md$", [disk])
     assert missed and "as Obsidian names it: bank statement.md" in missed[0]
-    assert tool.livesync_gaps(tool.path_entry(disk, False), [disk]) == []
+    joined = "|[]|".join(tool.path_entry(f, False) for f in tool.entry_forms(disk))
+    assert tool.livesync_gaps(joined, [disk]) == []
 
 
 def test_round8_the_normalize_model_answers_as_obsidians_own_function_does(tool):
@@ -1081,3 +1061,123 @@ def test_round8_the_normalize_model_answers_as_obsidians_own_function_does(tool)
         assert out.returncode == 0, out.stderr
         return json.loads(out.stdout)
     assert run_js(tool.OBSIDIAN_NORMALIZE_JS) == run_js(real)
+
+
+# ---- round 9: exact entries, and neighbours reported from the finished list on every run
+
+def plain_vault(tool, env, app):
+    """A vault without git, with LiveSync, and ordinary notes in several folders."""
+    path = livesync_vault(tool, env, app)
+    for rel in ("notes/b.md", "projects/plan.md", "board.base", "map.canvas"):
+        os.makedirs(os.path.dirname(os.path.join(path, rel)) or path, exist_ok=True)
+        open(os.path.join(path, rel), "w").write("n")
+    return path
+
+
+ORDINARY = ["notes/a.md", "notes/b.md", "projects/plan.md", "board.base", "map.canvas"]
+
+
+@pytest.mark.parametrize("folder", ["\u0424\u043e\u0442\u043e", "\U0001F4F7", "\u79c1"])
+def test_round9_a_left_out_folder_named_in_other_letters_catches_only_itself(tool, env, app, capsys, folder):
+    """Round 8's failure 1: Фото/, 📷/ and leave_out ['私'] became ^[^/]+\\/ and left every foldered note out."""
+    path = plain_vault(tool, env, app)
+    open(os.path.join(path, ".vault-sync.yaml"), "w").write(f"version: 1\nleave_out: [{json.dumps(folder, ensure_ascii=False)}]\n")
+    os.makedirs(os.path.join(path, folder))
+    open(os.path.join(path, folder, "x.md"), "w").write("s")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
+    assert js_misses(joined, [f"{folder}/x.md"], tool) == []
+    assert js_misses(joined, ORDINARY, tool) == ORDINARY
+    fm, _block, _ = record_of(tool, env, path)
+    assert not fm.get("filter_also_left_out")
+
+
+@pytest.mark.parametrize("folder", ["\u0424\u043e\u0442\u043e", "\U0001F4F7"])
+def test_round9_an_ignored_folder_named_in_other_letters_catches_only_itself(tool, env, app, capsys, folder):
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".gitignore"), "w").write(folder + "/\n")
+    os.makedirs(os.path.join(path, folder))
+    open(os.path.join(path, folder, "x.md"), "w").write("s")
+    open(os.path.join(path, "notes", "b.md"), "w").write("n")
+    git(path, "add", "notes")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
+    assert js_misses(joined, [f"{folder}/x.md"], tool) == []
+    assert js_misses(joined, ["notes/a.md", "notes/b.md"], tool) == ["notes/a.md", "notes/b.md"]
+    fm, _block, _ = record_of(tool, env, path)
+    assert not fm.get("filter_also_left_out")
+
+
+def test_round9_a_hyphen_name_is_not_caught_by_the_entry_for_a_no_break_space(tool, env, app, capsys):
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".gitignore"), "w").write("a\u00a0b.md\n")
+    open(os.path.join(path, "a\u00a0b.md"), "w").write("s")
+    open(os.path.join(path, "a-b.md"), "w").write("n")
+    git(path, "add", "a-b.md")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
+    assert js_misses(joined, ["a\u00a0b.md"], tool) == []
+    assert js_misses(joined, ["a-b.md"], tool) == ["a-b.md"]
+    fm, _block, _ = record_of(tool, env, path)
+    assert not fm.get("filter_also_left_out")
+
+
+def test_round9_the_one_true_collision_is_reported(tool, env, app, capsys):
+    """A tracked `bank statement.md` beside an ignored `bank<U+00A0>statement.md`: Obsidian names both the same, so
+    the entry that keeps the ignored one out also catches the tracked one. Reported on the record and printed."""
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".gitignore"), "w").write("bank\u00a0statement.md\n")
+    open(os.path.join(path, "bank\u00a0statement.md"), "w").write("s")
+    open(os.path.join(path, "bank statement.md"), "w").write("n")
+    git(path, "add", "bank statement.md")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    assert "also left out, though no rule meant it: bank statement.md | ^bank\\x20statement\\.md$" in out
+    fm, _block, _ = record_of(tool, env, path)
+    assert fm["filter_also_left_out"] == ["bank statement.md | ^bank\\x20statement\\.md$"]
+
+
+def test_round9_a_kept_entry_that_catches_a_tracked_note_is_reported_on_every_run(tool, env, app, capsys):
+    """Round 8's failure 2: the report was emptied on the next run while the entry still caught the note."""
+    path = livesync_vault(tool, env, app, current="^notes\\/a")
+    git(path, "init", "-q")
+    git(path, "add", "notes")
+    for _ in range(2):
+        code, out = run(tool, path, capsys)
+        assert code == 0, out
+        fm, _block, _ = record_of(tool, env, path)
+        assert fm["filter_also_left_out"] == ["notes/a.md | ^notes\\/a"]
+        assert "also left out, though no rule meant it: notes/a.md | ^notes\\/a" in out
+
+
+def test_round9_in_a_vault_without_git_ordinary_notes_are_the_neighbours(tool, env, app, capsys):
+    path = plain_vault(tool, env, app)
+    ls = data_json(path, "obsidian-livesync")
+    ls["syncIgnoreRegEx"] = "^projects\\/"
+    write_json(os.path.join(path, ".obsidian/plugins/obsidian-livesync/data.json"), ls)
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    fm, _block, _ = record_of(tool, env, path)
+    assert fm["filter_also_left_out"] == ["projects/plan.md | ^projects\\/"]
+
+
+def test_round9_entries_are_exact_for_every_form(tool):
+    entries = [tool.path_entry(f, False) for f in tool.entry_forms("bank\u00a0statement.md")]
+    assert "^bank\u00a0statement\\.md$" in entries and "^bank\\x20statement\\.md$" in entries
+    assert all("[^/]" not in e and ".*" not in e for e in entries)
+    assert tool.path_entry("a\\b secret.md", False) == "^a\\\\b\\x20secret\\.md$"
+    assert tool.path_entry(tool.obsidian_name("a\\b secret.md"), False) == "^a\\/b\\x20secret\\.md$"
+
+
+def test_round9_the_python_form_of_obsidians_name_matches_the_model(tool):
+    if not shutil.which("node"):
+        pytest.skip("skipped: node is not installed")
+    paths = ["bank\u00a0statement.md", "a\\b secret.md", "//x//y/", "\\x\\", "cafe\u0301.md", "c\u202ff/s.md",
+             "\U0001F512 x.md", "se\u200bcret.md", "  spaced  .md", "", "/", "a/./b", "\u0424\u043e\u0442\u043e/x.md"]
+    script = "const paths=JSON.parse(require('fs').readFileSync(0,'utf8'));process.stdout.write(JSON.stringify(paths.map(obsidianNormalizePath)))"
+    out = subprocess.run([shutil.which("node"), "-e", tool.OBSIDIAN_NORMALIZE_JS + script], input=json.dumps(paths),
+                         capture_output=True, text=True)
+    assert json.loads(out.stdout) == [tool.obsidian_name(p) for p in paths]

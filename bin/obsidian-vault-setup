@@ -1524,40 +1524,27 @@ def encode_pattern(pattern):
     return "\\" + text if text.startswith("!") else text
 
 
-LITERAL_NAME_CHARACTERS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+def obsidian_name(path):
+    """The name Obsidian hands LiveSync for a path on disk: its normalizePath (quoted at OBSIDIAN_NORMALIZE_JS):
+    runs of slashes and backslashes become one /, slashes at both ends go, U+00A0 and U+202F become a space, NFC."""
+    import re
+    import unicodedata
+    p = re.sub(r"[\\/]+", "/", path)
+    p = re.sub(r"^/+|/+$", "", p) or "/"
+    return unicodedata.normalize("NFC", p.replace("\u00a0", " ").replace("\u202f", " "))
 
 
-def wildcard_name(path):
-    """A name on disk as an entry fragment that no rewriting by Obsidian or LiveSync can break (round 8): ASCII letters,
-    digits, `-` and `_` stay as they are, `.` is escaped, `/` between components is kept (escaped); every other run of
-    characters becomes one wildcard: `[^/]+` (one or more characters that are not a slash), or `.*` when the run holds
-    a backslash, which Obsidian turns into a slash that may then collapse into its neighbour. Returns (fragment,
-    widened): widened when any wildcard was written, so the entry may match a few more paths than this one."""
-    out, i, widened = [], 0, False
-    while i < len(path):
-        c = path[i]
-        if c in LITERAL_NAME_CHARACTERS:
-            out.append(c)
-            i += 1
-        elif c == ".":
-            out.append("\\.")
-            i += 1
-        elif c == "/":
-            out.append("\\/")
-            i += 1
-        else:
-            j = i
-            while j < len(path) and path[j] not in LITERAL_NAME_CHARACTERS and path[j] not in "./":
-                j += 1
-            out.append(".*" if "\\" in path[i:j] else "[^/]+")
-            widened = True
-            i = j
-    return "".join(out), widened
+def entry_forms(rel):
+    """Every form of a path an entry is written for (round 9: exact entries): as stored on disk, composed, decomposed,
+    and as Obsidian names it."""
+    return list(dict.fromkeys(name_forms(rel) + [obsidian_name(rel)]))
 
 
 def path_entry(rel, is_dir):
-    """The anchored entry that leaves out one path: `^…\\/` for a folder, `^…$` for a file (see wildcard_name)."""
-    return "^" + wildcard_name(rel.rstrip("/"))[0] + ("\\/" if is_dir else "$")
+    """The anchored entry that leaves out exactly one path: `^…\\/` for a folder, `^…$` for a file. Every character is
+    literal: regular-expression characters escaped, and what LiveSync strips (space, line feed, carriage return, tab)
+    written as its escape (round 7); letters of any script and emoji stay as they are (round 9)."""
+    return "^" + _escape(rel.rstrip("/")) + ("\\/" if is_dir else "$")
 
 
 def repository_marker(vault_path):
@@ -1663,7 +1650,7 @@ def name_key(case_folded):
 def link_entry(rel):
     """One entry for a symbolic link's own name that also covers everything beneath it (a link to a folder is a
     folder to LiveSync, a link to a file a file)."""
-    return "^" + wildcard_name(rel.rstrip("/"))[0] + "(\\/|$)"
+    return "^" + _escape(rel.rstrip("/")) + "(\\/|$)"
 
 
 def _rule_b_stop(what, out=None, error=None):
@@ -1927,14 +1914,12 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
             listed = [c for c in listed if c not in inside] + [d]
     for d in listed:
         undecided.append({"path": d + "/", "bytes": sizes[d], "rule": f"G: a folder over {folder_max / mb:g} MB"})
-    widened = {}   # entry -> the disk path it stands for, when it holds a wildcard (round 8)
+    meant = []   # (rel, is_folder): the paths the rules mean to leave out, for the neighbour report (round 9)
 
     def add_path(rel, kind, why):
-        for form in name_forms(rel):
-            entry = link_entry(form) if kind == "link" else path_entry(form, kind in (True, "dir"))
-            add(entry, why)
-            if wildcard_name(form.rstrip("/"))[1]:
-                widened.setdefault(entry, rel)
+        for form in entry_forms(rel):
+            add(link_entry(form) if kind == "link" else path_entry(form, kind in (True, "dir")), why)
+        meant.append((rel.rstrip("/"), kind in (True, "dir", "link")))
 
     for rel, is_dir, why in per_path:
         add_path(rel, is_dir, why)
@@ -1950,10 +1935,30 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
             must_cover += covered_files(vault_path, rel, kind)
     for item in sorted(undecided, key=lambda u: u["path"]):
         add_path(item["path"].rstrip("/"), item["path"].endswith("/"), item["rule"])
-    synced_by_git = sorted(p for p in (git_listed or []) if os.path.lexists(os.path.join(vault_path, p)))
+    # The files meant to sync, for the neighbour report: what git lists (tracked, or untracked and not ignored); in a
+    # vault without git, every ordinary note, Base and canvas. Those no rule means to leave out are the ones an entry
+    # must not catch by accident (round 9).
+    if git_listed is not None:
+        candidates = [p for p in git_listed if os.path.lexists(os.path.join(vault_path, p))]
+    else:
+        candidates = []
+        for dirpath, dirnames, filenames in os.walk(vault_path, followlinks=False):
+            rel_dir = os.path.relpath(dirpath, vault_path)
+            dirnames[:] = [d for d in dirnames if d != ".git" and not (rel_dir == "." and d in WALK_PRUNE)]
+            for n in filenames:
+                if _ext(n) in ("md", "base", "canvas"):
+                    candidates.append(n if rel_dir == "." else f"{rel_dir}/{n}")
+    meant_files = {r for r, folder in meant if not folder}
+    meant_folders = [r for r, folder in meant if folder]
+
+    def is_meant(path):
+        return (path in meant_files or by_pattern(path, False) or path in includes
+                or any(path.startswith(f + "/") for f in meant_folders))
+
+    should_sync = sorted(p for p in candidates if not is_meant(p))
     return {"entries": entries, "reasons": reasons, "undecided": sorted(undecided, key=lambda u: u["path"]),
             "refused": refused, "includes": sorted(includes), "must_cover": must_cover,
-            "widened": widened, "synced_by_git": synced_by_git}
+            "should_sync": should_sync}
 
 
 def python_pattern(pattern):
@@ -2086,7 +2091,7 @@ let data = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => { data += chunk; });
 process.stdin.on('end', () => {
-  const { list, flags, paths, widened, neighbours } = JSON.parse(data);
+  const { list, flags, paths, neighbours } = JSON.parse(data);
   let compiled;
   try { compiled = parseCustomRegExpList(list, flags, "|[]|"); }
   catch (e) { process.stdout.write(JSON.stringify({ error: e.message })); return; }
@@ -2097,34 +2102,39 @@ process.stdin.on('end', () => {
       if (!compiled.some(r => r.test(form))) { missed.push(form === path ? path : path + "  (as Obsidian names it: " + form + ")"); break; }
     }
   }
-  let caught = [];
-  try {
-    const wide = parseCustomRegExpList((widened || []).join("|[]|"), flags, "|[]|");
-    for (const path of neighbours || []) {
-      for (const r of wide) {
-        if (r.test(path) || r.test(obsidianNormalizePath(path))) { caught.push([path, "!!".repeat(r.negate ? 1 : 0) + r.pattern]); break; }
-      }
+  const caught = [];
+  for (const path of neighbours || []) {
+    for (const r of compiled) {
+      if (r.test(path) || r.test(obsidianNormalizePath(path))) { caught.push([path, r.pattern]); break; }
     }
-  } catch (e) { caught = []; }
+  }
   process.stdout.write(JSON.stringify({ missed, inverted, caught }));
 });
 """
 
 
-def livesync_gaps(joined, paths, case_sensitive=False, widened=(), neighbours=(), caught=None):
+def livesync_gaps(joined, paths, case_sensitive=False, neighbours=(), caught=None):
     """The final check (round 6): the paths of `paths` that the finished list does not match, tested the way LiveSync
     tests them: the list split on its separator, each pattern a JavaScript RegExp with flag i, against each file path,
     by node. Patterns and paths go in as JSON on stdin, never through a shell. No node: Stop; Python's engine is never
     the fallback."""
     pieces = joined.replace("\n", "").replace(" ", "").split(LIVESYNC_SEPARATOR)
-    if not paths and not widened and not any(p.startswith("!!") for p in pieces):
+    if not paths and not neighbours and not any(p.startswith("!!") for p in pieces):
         return []
     node = shutil.which("node")
     if not node:
-        raise Stop("node is not installed: the finished left-out list cannot be checked the way LiveSync reads it, so "
-                   "nothing is written")
+        if paths:
+            raise Stop("node is not installed: the finished left-out list cannot be checked the way LiveSync reads it, "
+                       "so nothing is written")
+        inverted = [p for p in pieces if p.startswith("!!")]
+        if inverted:
+            raise Stop(f"the finished list holds an inverted pattern as LiveSync reads it ({inverted[0][:120]!r}), which "
+                       "would leave out every path the rest does not match; setup never writes one, so nothing is written")
+        if caught is not None:
+            caught.append(None)   # the neighbour report could not run: said so in the printout, never a stop
+        return []
     payload = json.dumps({"list": joined, "flags": "" if case_sensitive else "i", "paths": paths,
-                          "widened": list(widened), "neighbours": list(neighbours)}, ensure_ascii=True)
+                          "neighbours": list(neighbours)}, ensure_ascii=True)
     try:
         out = subprocess.run([node, "-e", LIVESYNC_CHECK_JS], input=payload, capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.SubprocessError) as e:
@@ -2431,7 +2441,7 @@ def run_setup(path, args):
             caught = []
             gaps = livesync_gaps(LIVESYNC_SEPARATOR.join(final), computed["must_cover"],
                                  case_sensitive=bool((ls or {}).get("handleFilenameCaseSensitive")),
-                                 widened=list(computed["widened"]), neighbours=computed["synced_by_git"], caught=caught)
+                                 neighbours=computed["should_sync"], caught=caught)
             if gaps:
                 shown = ", ".join(json.dumps(g) for g in gaps[:5]) + (f" and {len(gaps) - 5} more" if len(gaps) > 5 else "")
                 return stop("3-left-out", f"the finished list would not keep out {len(gaps)} path(s) git keeps out, as "
@@ -2444,15 +2454,17 @@ def run_setup(path, args):
                 + list((block.get("filter_pending") or {}).get("settings_omit") or [])))
             settings_final, settings_added = settings_omit_list(path, rules, settings_current)
             rec.set("filter_undecided", [undecided_line(u) for u in computed["undecided"]])
-            # Widened entries and the paths they also catch (round 8): left out is reversible, and each is shown.
-            widened_lines = sorted(f"{entry} | {disk}" for entry, disk in computed["widened"].items())
-            if widened_lines != list(rec.fm.get("filter_widened") or []):
-                rec.set("filter_widened", widened_lines)
+            # Neighbours (round 9): every file meant to sync that the finished list catches, recomputed on every run
+            # from the list as written (kept entries and extra patterns included). Reported, never a stop.
+            if None in caught:
+                out.append("neighbours not checked: node is not installed (the report of files a left-out entry also "
+                           "catches needs it; nothing in this vault needed rule B's check)")
+                caught = [c for c in caught if c is not None]
             neighbour_lines = sorted(dict.fromkeys(f"{path} | {entry}" for path, entry in caught))
             if neighbour_lines != list(rec.fm.get("filter_also_left_out") or []):
                 rec.set("filter_also_left_out", neighbour_lines)
             for line_text in neighbour_lines:
-                out.append(f"also left out by a widened entry: {line_text}")
+                out.append(f"also left out, though no rule meant it: {line_text}")
             if kept != list(rec.fm.get("filter_kept") or []):
                 rec.set("filter_kept", kept)
             if from_plugin:
