@@ -327,3 +327,53 @@ process.stdout.write(JSON.stringify(out));
     out = subprocess.run([node, "-e", script], input=json.dumps(cases), capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
+
+
+# ---- Obsidian's normalizePath, cut from the installed app bundle at test time (round 8)
+
+def obsidian_bundle():
+    """The newest Obsidian app bundle on this Mac (an update in Obsidian's support folder, else the app's own), or
+    None; $OBSIDIAN_APP_BUNDLE overrides."""
+    import glob
+    explicit = os.environ.get("OBSIDIAN_APP_BUNDLE")
+    if explicit:
+        return explicit if os.path.exists(explicit) else None
+    updates = sorted(glob.glob(os.path.expanduser("~/Library/Application Support/obsidian/obsidian-*.asar")))
+    for path in reversed(updates):
+        return path
+    app = "/Applications/Obsidian.app/Contents/Resources/obsidian.asar"
+    return app if os.path.exists(app) else None
+
+
+def obsidian_normalize_function(path):
+    """normalizePath and the two functions it calls, cut verbatim from the bundle, defining obsidianNormalizePath."""
+    import re as _re
+    text = open(path, "rb").read().decode("utf-8", "replace")
+    m = _re.search(r'function (\w+)\(o\)\{return (\w+)\((\w+)\(o\)\)\.normalize\("NFC"\)\}', text)
+    if not m:
+        return None
+    outer, space_fn, slash_fn = m.groups()
+    slash = _re.search(r"function " + _re.escape(slash_fn) + r"\(o\)\{return .*?,o\}", text[m.start() - 2000:m.end() + 2000])
+    space = _re.search(r"var (\w+)=/\\u00A0\|\\u202F/g;function " + _re.escape(space_fn) + r"\(o\)\{return o\.replace\(\1,\" \"\)\}", text)
+    if not slash or not space:
+        return None
+    return space.group(0) + ";" + slash.group(0) + ";" + m.group(0) + f";const obsidianNormalizePath={outer};"
+
+
+def judge_in_both_forms(livesync_prelude, normalize_prelude, cases):
+    """For each (list, flags, paths): whether the list keeps out each path both as it is on disk and as Obsidian
+    names it (normalizePath), with LiveSync's parsing."""
+    import shutil as _shutil
+    node = _shutil.which("node")
+    script = livesync_prelude + normalize_prelude + r"""
+const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const out = cases.map(([list, flags, paths]) => {
+  try { const c = parseCustomRegExpList(list, flags, "|[]|");
+        return paths.map(p => c.some(r => r.test(p)) && c.some(r => r.test(obsidianNormalizePath(p)))); }
+  catch (e) { return "error"; }
+});
+process.stdout.write(JSON.stringify(out));
+"""
+    out = subprocess.run([node, "-e", script], input=json.dumps(cases), capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)

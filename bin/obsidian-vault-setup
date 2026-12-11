@@ -1524,9 +1524,40 @@ def encode_pattern(pattern):
     return "\\" + text if text.startswith("!") else text
 
 
+LITERAL_NAME_CHARACTERS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+
+
+def wildcard_name(path):
+    """A name on disk as an entry fragment that no rewriting by Obsidian or LiveSync can break (round 8): ASCII letters,
+    digits, `-` and `_` stay as they are, `.` is escaped, `/` between components is kept (escaped); every other run of
+    characters becomes one wildcard: `[^/]+` (one or more characters that are not a slash), or `.*` when the run holds
+    a backslash, which Obsidian turns into a slash that may then collapse into its neighbour. Returns (fragment,
+    widened): widened when any wildcard was written, so the entry may match a few more paths than this one."""
+    out, i, widened = [], 0, False
+    while i < len(path):
+        c = path[i]
+        if c in LITERAL_NAME_CHARACTERS:
+            out.append(c)
+            i += 1
+        elif c == ".":
+            out.append("\\.")
+            i += 1
+        elif c == "/":
+            out.append("\\/")
+            i += 1
+        else:
+            j = i
+            while j < len(path) and path[j] not in LITERAL_NAME_CHARACTERS and path[j] not in "./":
+                j += 1
+            out.append(".*" if "\\" in path[i:j] else "[^/]+")
+            widened = True
+            i = j
+    return "".join(out), widened
+
+
 def path_entry(rel, is_dir):
-    """The anchored entry that leaves out exactly one path."""
-    return "^" + _escape(rel.rstrip("/")) + ("\\/" if is_dir else "$")
+    """The anchored entry that leaves out one path: `^…\\/` for a folder, `^…$` for a file (see wildcard_name)."""
+    return "^" + wildcard_name(rel.rstrip("/"))[0] + ("\\/" if is_dir else "$")
 
 
 def repository_marker(vault_path):
@@ -1632,7 +1663,7 @@ def name_key(case_folded):
 def link_entry(rel):
     """One entry for a symbolic link's own name that also covers everything beneath it (a link to a folder is a
     folder to LiveSync, a link to a file a file)."""
-    return "^" + _escape(rel.rstrip("/")) + "(\\/|$)"
+    return "^" + wildcard_name(rel.rstrip("/"))[0] + "(\\/|$)"
 
 
 def _rule_b_stop(what, out=None, error=None):
@@ -1772,10 +1803,10 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
             refused.append((p, "include cannot be honoured: a pattern of the list covers it"))
     leave_out = {p for p in choices.get("leave_out") or []}
 
-    listed = git_allowed(vault_path)           # None: rule B has nothing to read
+    git_listed = git_allowed(vault_path)       # None: rule B has nothing to read
     folded = case_insensitive(vault_path)
     fold = name_key(True)
-    allowed = None if listed is None else {nfc(p) for p in listed}
+    allowed = None if git_listed is None else {nfc(p) for p in git_listed}
     allowed_dirs, by_fold, dirs_by_fold = set(), {}, {}
     if allowed is not None:
         for p in allowed:
@@ -1896,9 +1927,17 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
             listed = [c for c in listed if c not in inside] + [d]
     for d in listed:
         undecided.append({"path": d + "/", "bytes": sizes[d], "rule": f"G: a folder over {folder_max / mb:g} MB"})
-    for rel, is_dir, why in per_path:
+    widened = {}   # entry -> the disk path it stands for, when it holds a wildcard (round 8)
+
+    def add_path(rel, kind, why):
         for form in name_forms(rel):
-            add(link_entry(form) if is_dir == "link" else path_entry(form, is_dir), why)
+            entry = link_entry(form) if kind == "link" else path_entry(form, kind in (True, "dir"))
+            add(entry, why)
+            if wildcard_name(form.rstrip("/"))[1]:
+                widened.setdefault(entry, rel)
+
+    for rel, is_dir, why in per_path:
+        add_path(rel, is_dir, why)
     # Rule B's own entries, unconditional (round 6: a pattern Python matched made the walk above skip a path that
     # LiveSync's JavaScript does not match). Every path git's allow-list does not hold gets its entry here, whatever
     # else covers it; duplicate cover is harmless. must_cover lists the file paths the finished list must match.
@@ -1907,14 +1946,14 @@ def compute_left_out(vault_path, rules, choices=None, code_include=False, confir
         for rel, kind in rule_b_paths(vault_path, listed_path, includes):
             why = {"link": "B: a symbolic link git does not list", "dir": "B: git does not list it as tracked or not ignored",
                    "file": "B: git does not list it as tracked or not ignored"}[kind]
-            for form in name_forms(rel):
-                add(link_entry(form) if kind == "link" else path_entry(form, kind == "dir"), why)
+            add_path(rel, kind, why)
             must_cover += covered_files(vault_path, rel, kind)
     for item in sorted(undecided, key=lambda u: u["path"]):
-        for form in name_forms(item["path"].rstrip("/")):
-            add(path_entry(form, item["path"].endswith("/")), item["rule"])
+        add_path(item["path"].rstrip("/"), item["path"].endswith("/"), item["rule"])
+    synced_by_git = sorted(p for p in (git_listed or []) if os.path.lexists(os.path.join(vault_path, p)))
     return {"entries": entries, "reasons": reasons, "undecided": sorted(undecided, key=lambda u: u["path"]),
-            "refused": refused, "includes": sorted(includes), "must_cover": must_cover}
+            "refused": refused, "includes": sorted(includes), "must_cover": must_cover,
+            "widened": widened, "synced_by_git": synced_by_git}
 
 
 def python_pattern(pattern):
@@ -2028,35 +2067,64 @@ function parseCustomRegExpList(list, flags, delimiter) {
 }
 """
 
-LIVESYNC_CHECK_JS = LIVESYNC_MODEL_JS + r"""
+# Obsidian 1.16.1, obsidian.asar, read on 2026-12-10: the vault hands LiveSync paths through normalizePath, which is
+#   function xe(o){return Oc(pa(o)).normalize("NFC")}
+#   function pa(o){return o=o.replace(/([\\/])+/g,"/").replace(/(^\/+|\/+$)/g,""),o===""&&(o="/"),o}
+#   var B0e=/\u00A0|\u202F/g;function Oc(o){return o.replace(B0e," ")}
+# (slashes and backslashes collapse to one /, leading and trailing slashes go, U+00A0 and U+202F become a space, then
+# NFC; no other trimming). The model below follows it, and the final check judges both the disk form and this form.
+OBSIDIAN_NORMALIZE_JS = r"""
+function obsidianNormalizePath(o) {
+  o = o.replace(/([\\/])+/g, "/").replace(/(^\/+|\/+$)/g, "");
+  if (o === "") o = "/";
+  return o.replace(/\u00A0|\u202F/g, " ").normalize("NFC");
+}
+"""
+
+LIVESYNC_CHECK_JS = LIVESYNC_MODEL_JS + OBSIDIAN_NORMALIZE_JS + r"""
 let data = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => { data += chunk; });
 process.stdin.on('end', () => {
-  const { list, flags, paths } = JSON.parse(data);
+  const { list, flags, paths, widened, neighbours } = JSON.parse(data);
   let compiled;
   try { compiled = parseCustomRegExpList(list, flags, "|[]|"); }
   catch (e) { process.stdout.write(JSON.stringify({ error: e.message })); return; }
   const inverted = compiled.filter(r => r.negate).map(r => "!!" + r.pattern);
-  const missed = paths.filter(path => !compiled.some(r => r.test(path)));
-  process.stdout.write(JSON.stringify({ missed, inverted }));
+  const missed = [];
+  for (const path of paths) {
+    for (const form of [path, obsidianNormalizePath(path)]) {
+      if (!compiled.some(r => r.test(form))) { missed.push(form === path ? path : path + "  (as Obsidian names it: " + form + ")"); break; }
+    }
+  }
+  let caught = [];
+  try {
+    const wide = parseCustomRegExpList((widened || []).join("|[]|"), flags, "|[]|");
+    for (const path of neighbours || []) {
+      for (const r of wide) {
+        if (r.test(path) || r.test(obsidianNormalizePath(path))) { caught.push([path, "!!".repeat(r.negate ? 1 : 0) + r.pattern]); break; }
+      }
+    }
+  } catch (e) { caught = []; }
+  process.stdout.write(JSON.stringify({ missed, inverted, caught }));
 });
 """
 
 
-def livesync_gaps(joined, paths, case_sensitive=False):
+def livesync_gaps(joined, paths, case_sensitive=False, widened=(), neighbours=(), caught=None):
     """The final check (round 6): the paths of `paths` that the finished list does not match, tested the way LiveSync
     tests them: the list split on its separator, each pattern a JavaScript RegExp with flag i, against each file path,
     by node. Patterns and paths go in as JSON on stdin, never through a shell. No node: Stop; Python's engine is never
     the fallback."""
     pieces = joined.replace("\n", "").replace(" ", "").split(LIVESYNC_SEPARATOR)
-    if not paths and not any(p.startswith("!!") for p in pieces):
+    if not paths and not widened and not any(p.startswith("!!") for p in pieces):
         return []
     node = shutil.which("node")
     if not node:
         raise Stop("node is not installed: the finished left-out list cannot be checked the way LiveSync reads it, so "
                    "nothing is written")
-    payload = json.dumps({"list": joined, "flags": "" if case_sensitive else "i", "paths": paths}, ensure_ascii=True)
+    payload = json.dumps({"list": joined, "flags": "" if case_sensitive else "i", "paths": paths,
+                          "widened": list(widened), "neighbours": list(neighbours)}, ensure_ascii=True)
     try:
         out = subprocess.run([node, "-e", LIVESYNC_CHECK_JS], input=payload, capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.SubprocessError) as e:
@@ -2075,6 +2143,8 @@ def livesync_gaps(joined, paths, case_sensitive=False):
     if answer.get("inverted"):
         raise Stop(f"the finished list holds an inverted pattern as LiveSync reads it ({answer['inverted'][0][:120]!r}), which "
                    "would leave out every path the rest does not match; setup never writes one, so nothing is written")
+    if caught is not None:
+        caught.extend(answer.get("caught") or [])
     return answer["missed"]
 
 
@@ -2358,8 +2428,10 @@ def run_setup(path, args):
                                                           rules.get("retired"), computed["includes"])
             # The final check (round 6): every path git keeps out must be matched by the finished list the way
             # LiveSync's JavaScript matches it, before the list is written anywhere (LiveSync or the record).
+            caught = []
             gaps = livesync_gaps(LIVESYNC_SEPARATOR.join(final), computed["must_cover"],
-                                 case_sensitive=bool((ls or {}).get("handleFilenameCaseSensitive")))
+                                 case_sensitive=bool((ls or {}).get("handleFilenameCaseSensitive")),
+                                 widened=list(computed["widened"]), neighbours=computed["synced_by_git"], caught=caught)
             if gaps:
                 shown = ", ".join(json.dumps(g) for g in gaps[:5]) + (f" and {len(gaps) - 5} more" if len(gaps) > 5 else "")
                 return stop("3-left-out", f"the finished list would not keep out {len(gaps)} path(s) git keeps out, as "
@@ -2372,6 +2444,15 @@ def run_setup(path, args):
                 + list((block.get("filter_pending") or {}).get("settings_omit") or [])))
             settings_final, settings_added = settings_omit_list(path, rules, settings_current)
             rec.set("filter_undecided", [undecided_line(u) for u in computed["undecided"]])
+            # Widened entries and the paths they also catch (round 8): left out is reversible, and each is shown.
+            widened_lines = sorted(f"{entry} | {disk}" for entry, disk in computed["widened"].items())
+            if widened_lines != list(rec.fm.get("filter_widened") or []):
+                rec.set("filter_widened", widened_lines)
+            neighbour_lines = sorted(dict.fromkeys(f"{path} | {entry}" for path, entry in caught))
+            if neighbour_lines != list(rec.fm.get("filter_also_left_out") or []):
+                rec.set("filter_also_left_out", neighbour_lines)
+            for line_text in neighbour_lines:
+                out.append(f"also left out by a widened entry: {line_text}")
             if kept != list(rec.fm.get("filter_kept") or []):
                 rec.set("filter_kept", kept)
             if from_plugin:

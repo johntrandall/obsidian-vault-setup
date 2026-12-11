@@ -139,7 +139,8 @@ def test_property_nothing_git_ignores_is_missing_from_the_list(tool, tmp_path):
     for rel in files:
         out = subprocess.run(["git", "-C", str(tmp_path), "check-ignore", "-q", "--", rel], env=scrubbed(),
                              capture_output=True)
-        by_b = any(re.search(e, rel) for e, why in r["reasons"].items() if why.startswith("B:"))
+        by_b = any(re.search(e, rel) for e, why in r["reasons"].items()
+                   if why.startswith("B:") and e not in r["widened"])   # a widened entry may catch a neighbour (round 8)
         if out.returncode == 0:
             assert left_out(r, rel), f"ignored by git but not left out: {rel}"
         else:

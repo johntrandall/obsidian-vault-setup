@@ -750,14 +750,19 @@ def test_a_broken_repository_stops_the_run_with_no_list_written(tool, env, app, 
 # ---- round 6: rule B's entries are unconditional, and the finished list is checked by JavaScript
 
 def js_misses(joined, paths, tool=None):
-    """The paths the list does not keep out, as LiveSync reads it: LiveSync's own functions cut from a bundle on this
-    Mac when there is one, else the tool's model of them (round 7: the earlier helper skipped LiveSync's strip)."""
-    from setup_harness import bundle_functions, livesync_bundle, run_livesync_parse
+    """The paths the list does not keep out, as LiveSync reads it, judged both on the disk name and on the name Obsidian
+    hands LiveSync (normalizePath): the functions cut from the bundles on this Mac when there are some, else the tool's
+    models of them (rounds 7 and 8)."""
+    from setup_harness import (bundle_functions, judge_in_both_forms, livesync_bundle, obsidian_bundle,
+                               obsidian_normalize_function)
     if not shutil.which("node"):
         pytest.skip("skipped: node is not installed, so LiveSync's matching cannot be run")
+    tool = tool or load_tool()
     bundle = livesync_bundle()
-    prelude = bundle_functions(bundle) if bundle else (tool or load_tool()).LIVESYNC_MODEL_JS
-    [answer] = run_livesync_parse(prelude, [[joined, "i", paths]])
+    livesync = bundle_functions(bundle) if bundle else tool.LIVESYNC_MODEL_JS
+    app = obsidian_bundle()
+    normalize = (obsidian_normalize_function(app) if app else None) or tool.OBSIDIAN_NORMALIZE_JS
+    [answer] = judge_in_both_forms(livesync, normalize, [[joined, "i", paths]])
     assert answer != "error", f"LiveSync could not parse {joined!r}"
     return [p for p, kept_out in zip(paths, answer) if not kept_out]
 
@@ -986,3 +991,93 @@ def test_round7_a_default_pattern_holding_a_space_is_written_encoded(tool, tmp_p
     r = tool.compute_left_out(str(tmp_path), rules)
     assert "^Old\\x20Drafts/" in r["entries"] and "\\.tmp\\x20file$" in r["entries"]
     assert all(" " not in e for e in r["entries"])
+
+
+# ---- round 8: names Obsidian rewrites, widened entries and their neighbours
+
+ODD_NAMES = [
+    ("bank\u00a0statement.md", "bank*statement.md"),
+    ("Private\u00a0Journal/2026.md", "Private*Journal/"),
+    ("client\u202ffiles/ssn.md", "client*files/"),
+    ("a\\b secret.md", "a?b secret.md"),
+    ("\U0001F512 secret.md", "*secret.md"),
+    ("se\u200bcret.md", "se*cret.md"),
+]
+
+
+@pytest.mark.parametrize("name, ignore", ODD_NAMES)
+def test_round8_a_name_obsidian_rewrites_is_kept_out_in_both_forms(tool, env, app, capsys, name, ignore):
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".gitignore"), "w").write(ignore + "\n")
+    full = os.path.join(path, name)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    open(full, "w").write("s")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
+    assert js_misses(joined, [name], tool) == []
+    assert js_misses(joined, ["notes/a.md"], tool) == ["notes/a.md"]
+
+
+def test_round8_ordinary_notes_beside_an_odd_named_ignored_file_still_sync(tool, env, app, capsys):
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".gitignore"), "w").write("notes/*secret*\n")
+    open(os.path.join(path, "notes", "tax\u00a0secret.md"), "w").write("s")
+    for n in ("plan.md", "budget.md", "tax-notes.md"):
+        open(os.path.join(path, "notes", n), "w").write("n")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    joined = data_json(path, "obsidian-livesync")["syncIgnoreRegEx"]
+    assert js_misses(joined, ["notes/tax\u00a0secret.md"], tool) == []
+    assert js_misses(joined, ["notes/plan.md", "notes/budget.md", "notes/tax-notes.md"], tool) == \
+        ["notes/plan.md", "notes/budget.md", "notes/tax-notes.md"]
+
+
+def test_round8_a_widened_entry_that_catches_a_neighbour_is_shown_on_the_record(tool, env, app, capsys):
+    path = repo_livesync_vault(tool, env, app)
+    open(os.path.join(path, ".gitignore"), "w").write("a b.md\n")
+    open(os.path.join(path, "a b.md"), "w").write("s")
+    open(os.path.join(path, "a-b.md"), "w").write("n")      # git keeps it; ^a[^/]+b\.md$ also catches it
+    git(path, "add", "a-b.md")
+    code, out = run(tool, path, capsys)
+    assert code == 0, out
+    assert "also left out by a widened entry: a-b.md | ^a[^/]+b\\.md$" in out
+    fm, _block, _ = record_of(tool, env, path)
+    assert "^a[^/]+b\\.md$ | a b.md" in fm["filter_widened"]
+    assert fm["filter_also_left_out"] == ["a-b.md | ^a[^/]+b\\.md$"]
+
+
+def test_round8_an_extra_pattern_is_johns_and_is_not_widened(tool, tmp_path):
+    choices = {"extra": ["^Old Notes/(a|b)\\.md$"], "code": None, "include": [], "leave_out": []}
+    r = tool.compute_left_out(str(tmp_path), MANIFEST["sync_filter"], choices)
+    assert "^Old\\x20Notes/(a|b)\\.md$" in r["entries"]
+    assert not r["widened"]
+
+
+def test_round8_the_check_judges_obsidians_form_of_a_path(tool):
+    """An entry that matches the disk name but not Obsidian's form is a miss: the check stops."""
+    if not shutil.which("node"):
+        pytest.skip("skipped: node is not installed")
+    disk = "bank\u00a0statement.md"
+    exact_disk_entry = "^bank\u00a0statement\\.md$"     # matches the disk name only
+    missed = tool.livesync_gaps(exact_disk_entry, [disk])
+    assert missed and "as Obsidian names it: bank statement.md" in missed[0]
+    assert tool.livesync_gaps(tool.path_entry(disk, False), [disk]) == []
+
+
+def test_round8_the_normalize_model_answers_as_obsidians_own_function_does(tool):
+    from setup_harness import obsidian_bundle, obsidian_normalize_function
+    app = obsidian_bundle()
+    real = obsidian_normalize_function(app) if app else None
+    if not real:
+        pytest.skip("skipped: no Obsidian app bundle with a recognisable normalizePath on this Mac")
+    if not shutil.which("node"):
+        pytest.skip("skipped: node is not installed")
+    paths = ["bank\u00a0statement.md", "a\\b secret.md", "//x//y/", "\\x\\", "cafe\u0301.md", "c\u202ff/s.md",
+             "\U0001F512 x.md", "se\u200bcret.md", "  spaced  .md", "", "/", "a/./b"]
+    script = "const paths=JSON.parse(require('fs').readFileSync(0,'utf8'));process.stdout.write(JSON.stringify(paths.map(obsidianNormalizePath)))"
+    def run_js(prelude):
+        out = subprocess.run([shutil.which("node"), "-e", prelude + script], input=json.dumps(paths), capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr
+        return json.loads(out.stdout)
+    assert run_js(tool.OBSIDIAN_NORMALIZE_JS) == run_js(real)

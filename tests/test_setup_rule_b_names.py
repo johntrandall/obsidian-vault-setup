@@ -29,7 +29,9 @@ def left_out(result, rel, is_dir=False):
 
 
 def by_b(result, rel):
-    return any(re.search(e, rel) for e, why in result["reasons"].items() if why.startswith("B:"))
+    """Left out by one of rule B's exact entries (a widened entry may also catch a neighbour, by design: round 8)."""
+    return any(re.search(e, rel) for e, why in result["reasons"].items()
+               if why.startswith("B:") and e not in result.get("widened", {}))
 
 
 @pytest.fixture
